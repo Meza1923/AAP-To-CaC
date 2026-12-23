@@ -1,0 +1,8 @@
+---
+# Makes AAP match the entries in vars/main.yml: each entry holds the module
+# options, passed as they are. Unlisted objects and fields stay unchanged.
+- name: Ensure AAP workflow job templates are configured
+  ansible.controller.workflow_job_template: "{{ item | combine(cac_auth) }}"
+  loop: "{{ controller_workflow_job_templates }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"

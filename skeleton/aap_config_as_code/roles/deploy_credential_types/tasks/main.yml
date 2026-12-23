@@ -1,0 +1,8 @@
+---
+# Makes AAP match the entries in vars/main.yml: each entry holds the module
+# options, passed as they are. Unlisted objects and fields stay unchanged.
+- name: Ensure AAP credential types are configured
+  ansible.controller.credential_type: "{{ item | combine(cac_auth) }}"
+  loop: "{{ controller_credential_types }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"

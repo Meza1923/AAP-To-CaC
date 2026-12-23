@@ -1,0 +1,6 @@
+.venv/
+collections/
+export/
+output/
+tests/work/
+__pycache__/

@@ -1,0 +1,337 @@
+---
+# Round-trip test data. Creates (cac_fixture_state=present, default) or deletes
+# (cac_fixture_state=absent) a set of cactest-a2c-* objects covering every kind
+# the transform generates, plus the manual objects they refer to.
+# Connection: CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD,
+# CONTROLLER_VERIFY_SSL in the environment.
+- name: Round-trip test fixtures
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    p: cactest-a2c
+    cac_fixture_state: present
+    cac_git_url: https://github.com/ansible/test-playbooks.git
+
+  tasks:
+    - name: Create the fixtures
+      when: cac_fixture_state == 'present'
+      block:
+        # Manual objects: CaC only refers to them by name.
+        - name: Manual credential (no secret in it)
+          ansible.controller.credential:
+            name: "{{ p }}-machine"
+            organization: Default
+            credential_type: Machine
+            inputs:
+              username: cactest
+
+        - name: Manual notification template
+          ansible.controller.notification_template:
+            name: "{{ p }}-webhook"
+            organization: Default
+            notification_type: webhook
+            notification_configuration:
+              url: https://hooks.invalid/cactest
+              headers:
+                X-Cactest: "1"
+              http_method: POST
+              disable_ssl_verification: false
+              username: ""
+              password: ""
+
+        # Objects CaC manages.
+        - name: Credential type
+          ansible.controller.credential_type:
+            name: "{{ p }}-ctype"
+            kind: cloud
+            description: round-trip credential type
+            inputs:
+              fields:
+                - id: url
+                  label: URL
+                  type: string
+                - id: api_secret
+                  label: Secret
+                  type: string
+                  secret: true
+              required: [url]
+            injectors:
+              env:
+                CACTEST_URL: "{{ '{{' }} url {{ '}}' }}"
+
+        - name: Organization
+          ansible.controller.organization:
+            name: "{{ p }}-org"
+            description: round-trip org
+            max_hosts: 50
+            notification_templates_error:
+              - "{{ p }}-webhook"
+
+        - name: Team
+          ansible.controller.team:
+            name: "{{ p }}-team"
+            organization: "{{ p }}-org"
+            description: round-trip team
+
+        - name: Label
+          ansible.controller.label:
+            name: "{{ p }}-label"
+            organization: "{{ p }}-org"
+
+        - name: Execution environment
+          ansible.controller.execution_environment:
+            name: "{{ p }}-ee"
+            organization: "{{ p }}-org"
+            image: quay.io/ansible/creator-ee:latest
+            pull: missing
+            description: round-trip EE
+
+        - name: Organization default EE (org <-> EE dependency)
+          ansible.controller.organization:
+            name: "{{ p }}-org"
+            default_environment: "{{ p }}-ee"
+
+        - name: Project
+          ansible.controller.project:
+            name: "{{ p }}-project"
+            organization: "{{ p }}-org"
+            description: round-trip project
+            scm_type: git
+            scm_url: "{{ cac_git_url }}"
+            scm_branch: main
+            scm_update_on_launch: true
+            scm_update_cache_timeout: 30
+            scm_clean: true
+            timeout: 120
+            notification_templates_error:
+              - "{{ p }}-webhook"
+            wait: true
+
+        - name: Inventory
+          ansible.controller.inventory:
+            name: "{{ p }}-inv"
+            organization: "{{ p }}-org"
+            description: round-trip inventory
+            variables:
+              a: 1
+              nested:
+                b: [1, 2]
+
+        - name: Smart inventory
+          ansible.controller.inventory:
+            name: "{{ p }}-smart"
+            organization: "{{ p }}-org"
+            kind: smart
+            host_filter: name__startswith=cactest
+
+        - name: Inventory source
+          ansible.controller.inventory_source:
+            name: "{{ p }}-src"
+            inventory: "{{ p }}-inv"
+            organization: "{{ p }}-org"
+            source: scm
+            source_project: "{{ p }}-project"
+            source_path: inventories/inventory.ini
+            overwrite: true
+            update_on_launch: true
+            verbosity: 2
+            source_vars:
+              plugin_option: x
+
+        - name: Job template
+          ansible.controller.job_template:
+            name: "{{ p }}-jt"
+            organization: "{{ p }}-org"
+            description: round-trip job template
+            inventory: "{{ p }}-inv"
+            project: "{{ p }}-project"
+            playbook: debug.yml
+            execution_environment: "{{ p }}-ee"
+            credentials:
+              - "{{ p }}-machine"
+            labels:
+              - "{{ p }}-label"
+            forks: 5
+            limit: all
+            job_tags: t1,t2
+            verbosity: 1
+            become_enabled: true
+            diff_mode: true
+            ask_limit_on_launch: true
+            ask_variables_on_launch: true
+            host_config_key: cactest-callback-secret
+            webhook_service: github
+            extra_vars:
+              x: 1
+              list: [a, b]
+            notification_templates_success:
+              - "{{ p }}-webhook"
+            survey_enabled: true
+            survey_spec:
+              name: cactest survey
+              description: round trip
+              spec:
+                - question_name: Text
+                  variable: s_text
+                  type: text
+                  required: true
+                  default: hello
+                  min: 0
+                  max: 20
+                - question_name: Secret
+                  variable: s_pass
+                  type: password
+                  required: false
+                  default: not-for-git
+                  min: 0
+                  max: 32
+                - question_name: Pick
+                  variable: s_pick
+                  type: multiplechoice
+                  choices: [a, b]
+                  default: a
+                  required: true
+
+        - name: Workflow job template with all node kinds
+          ansible.controller.workflow_job_template:
+            name: "{{ p }}-wf"
+            organization: "{{ p }}-org"
+            description: round-trip workflow
+            extra_vars:
+              wf: true
+            labels:
+              - "{{ p }}-label"
+            ask_limit_on_launch: true
+            notification_templates_approvals:
+              - "{{ p }}-webhook"
+            workflow_nodes:
+              - identifier: n1-jt
+                unified_job_template:
+                  name: "{{ p }}-jt"
+                  type: job_template
+                  organization:
+                    name: "{{ p }}-org"
+                limit: localhost
+                related:
+                  success_nodes:
+                    - identifier: n2-approval
+              - identifier: n2-approval
+                unified_job_template:
+                  name: "{{ p }}-approval"
+                  description: approve it
+                  timeout: 600
+                  type: workflow_approval
+                related:
+                  success_nodes:
+                    - identifier: n3-project
+                  always_nodes:
+                    - identifier: n4-src
+              - identifier: n3-project
+                unified_job_template:
+                  name: "{{ p }}-project"
+                  type: project
+                  organization:
+                    name: "{{ p }}-org"
+              - identifier: n4-src
+                unified_job_template:
+                  name: "{{ p }}-src"
+                  type: inventory_source
+                  inventory:
+                    name: "{{ p }}-inv"
+                    organization:
+                      name: "{{ p }}-org"
+
+        - name: Schedule on the job template
+          ansible.controller.schedule:
+            name: "{{ p }}-sched"
+            unified_job_template: "{{ p }}-jt"
+            organization: "{{ p }}-org"
+            rrule: DTSTART:20270101T000000Z RRULE:FREQ=DAILY;INTERVAL=1
+            enabled: false
+            limit: localhost
+            extra_data:
+              s_text: from-schedule
+              s_pick: b
+            description: round-trip schedule
+
+        - name: Schedule on the inventory source
+          ansible.controller.schedule:
+            name: "{{ p }}-src-sched"
+            unified_job_template: "{{ p }}-src"
+            rrule: DTSTART:20270101T000000Z RRULE:FREQ=WEEKLY;INTERVAL=1
+            enabled: false
+
+    - name: Delete the fixtures, dependents first
+      when: cac_fixture_state == 'absent'
+      block:
+        - name: Schedules
+          ansible.controller.schedule:
+            name: "{{ item }}"
+            state: absent
+          loop: ["{{ p }}-sched", "{{ p }}-src-sched"]
+
+        - name: Workflow job template
+          ansible.controller.workflow_job_template:
+            name: "{{ p }}-wf"
+            organization: "{{ p }}-org"
+            state: absent
+
+        - name: Job template
+          ansible.controller.job_template:
+            name: "{{ p }}-jt"
+            organization: "{{ p }}-org"
+            state: absent
+
+        - name: Inventories (their sources go with them)
+          ansible.controller.inventory:
+            name: "{{ item }}"
+            organization: "{{ p }}-org"
+            state: absent
+          loop: ["{{ p }}-inv", "{{ p }}-smart"]
+
+        - name: Project
+          ansible.controller.project:
+            name: "{{ p }}-project"
+            organization: "{{ p }}-org"
+            state: absent
+
+        - name: Execution environment
+          ansible.controller.execution_environment:
+            name: "{{ p }}-ee"
+            state: absent
+
+        - name: Team
+          ansible.controller.team:
+            name: "{{ p }}-team"
+            organization: "{{ p }}-org"
+            state: absent
+
+        # Deleting the organization also removes its labels.
+        - name: Organization
+          ansible.controller.organization:
+            name: "{{ p }}-org"
+            state: absent
+
+        - name: Credential type
+          ansible.controller.credential_type:
+            name: "{{ p }}-ctype"
+            kind: cloud
+            state: absent
+
+        - name: Manual credential and notification template
+          when: cac_fixture_delete_manual | default(false) | bool
+          block:
+            - name: Credential
+              ansible.controller.credential:
+                name: "{{ p }}-machine"
+                organization: Default
+                credential_type: Machine
+                state: absent
+
+            - name: Notification template
+              ansible.controller.notification_template:
+                name: "{{ p }}-webhook"
+                organization: Default
+                state: absent

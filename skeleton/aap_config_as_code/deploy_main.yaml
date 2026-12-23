@@ -1,0 +1,86 @@
+---
+# Makes AAP match roles/*/vars/main.yml, using a temporary token. Only
+# "state: absent" entries are deleted; unlisted objects stay in AAP.
+# The AAP credential on the job template provides aap_hostname, aap_username
+# and aap_password. Outside AAP, pass them with -e, or pass cac_token.
+- name: Configure Ansible Automation Platform
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - controller_vars.yml
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    cac_auth:
+      controller_host: "{{ controller_host }}"
+      controller_oauthtoken: "{{ cac_token | default(generated_token.ansible_facts.aap_token.token) }}"
+      validate_certs: "{{ controller_validate_certs }}"
+
+  tasks:
+    - name: Show which commit this job applies
+      ansible.builtin.debug:
+        msg: "Project revision used by this job: {{ awx_project_revision | default('not run from AAP') }}"
+
+    - name: Generate a temporary token for this run
+      ansible.platform.token:
+        description: "Temporary CaC token, job {{ awx_job_id | default('') }}"
+        scope: write
+        aap_hostname: "{{ controller_host }}"
+        aap_username: "{{ aap_username }}"
+        aap_password: "{{ aap_password }}"
+        aap_validate_certs: "{{ controller_validate_certs }}"
+      register: generated_token
+      no_log: true
+      when: cac_token is not defined
+
+    - name: Apply the configuration, in dependency order
+      block:
+        - name: Deploy credential types
+          ansible.builtin.include_role:
+            name: deploy_credential_types
+        - name: Deploy organizations
+          ansible.builtin.include_role:
+            name: deploy_organizations
+        - name: Deploy teams
+          ansible.builtin.include_role:
+            name: deploy_teams
+        - name: Deploy labels
+          ansible.builtin.include_role:
+            name: deploy_labels
+        - name: Deploy execution environments
+          ansible.builtin.include_role:
+            name: deploy_execution_environments
+        - name: Set default execution environments of organizations
+          ansible.builtin.include_role:
+            name: deploy_organizations
+            tasks_from: default_environment.yml
+        - name: Deploy projects
+          ansible.builtin.include_role:
+            name: deploy_projects
+        - name: Deploy inventories
+          ansible.builtin.include_role:
+            name: deploy_inventories
+        - name: Deploy inventory sources
+          ansible.builtin.include_role:
+            name: deploy_inventory_sources
+        - name: Deploy job templates
+          ansible.builtin.include_role:
+            name: deploy_job_templates
+        - name: Deploy workflow job templates
+          ansible.builtin.include_role:
+            name: deploy_workflow_job_templates
+        - name: Deploy schedules
+          ansible.builtin.include_role:
+            name: deploy_schedules
+      always:
+        # A token cannot delete itself: this logs in with the password.
+        - name: Delete the temporary token
+          ansible.platform.token:
+            existing_token_id: "{{ generated_token.ansible_facts.aap_token.id | string }}"
+            state: absent
+            aap_hostname: "{{ controller_host }}"
+            aap_username: "{{ aap_username }}"
+            aap_password: "{{ aap_password }}"
+            aap_validate_certs: "{{ controller_validate_certs }}"
+          no_log: true
+          when: generated_token is not skipped

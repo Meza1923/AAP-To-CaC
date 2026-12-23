@@ -1,0 +1,8 @@
+---
+# Makes AAP match the entries in vars/main.yml: each entry holds the module
+# options, passed as they are. Unlisted objects and fields stay unchanged.
+- name: Ensure AAP teams are configured
+  ansible.controller.team: "{{ item | combine(cac_auth) }}"
+  loop: "{{ controller_teams }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"

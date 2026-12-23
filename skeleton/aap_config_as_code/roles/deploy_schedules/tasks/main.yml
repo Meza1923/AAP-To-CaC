@@ -1,0 +1,8 @@
+---
+# Makes AAP match the entries in vars/main.yml: each entry holds the module
+# options, passed as they are. Unlisted objects and fields stay unchanged.
+- name: Ensure AAP schedules are configured
+  ansible.controller.schedule: "{{ item | combine(cac_auth) }}"
+  loop: "{{ controller_schedules }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"

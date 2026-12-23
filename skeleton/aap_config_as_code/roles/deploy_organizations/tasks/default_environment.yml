@@ -1,0 +1,13 @@
+---
+# Runs after deploy_execution_environments: an organization must exist before
+# its execution environments, so its default one is set last.
+- name: Set the default execution environment of organizations
+  ansible.controller.organization:
+    name: "{{ item.name }}"
+    default_environment: "{{ item.default_environment }}"
+    controller_host: "{{ cac_auth.controller_host }}"
+    controller_oauthtoken: "{{ cac_auth.controller_oauthtoken }}"
+    validate_certs: "{{ cac_auth.validate_certs }}"
+  loop: "{{ controller_organizations | selectattr('default_environment', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.name }}: {{ item.default_environment }}"

@@ -1,0 +1,87 @@
+---
+# Export AAP with ansible.controller.export and turn the export into a CaC
+# tree in the Activity 2 layout (skeleton/ plus generated vars/main.yml files).
+#   ansible-playbook aap_to_cac.yml                    # export + transform
+#   ansible-playbook aap_to_cac.yml --tags transform   # reuse the last export
+# Connection: CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD,
+# CONTROLLER_VERIFY_SSL in the environment.
+- name: AAP to Configuration as Code
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    cac_export_file: "{{ playbook_dir }}/export/aap_export.json"
+    cac_output_dir: "{{ playbook_dir }}/output"
+    # Every kind except users (out of scope) and applications (gateway in 2.5+).
+    # Credentials and notification templates hold secrets: they are exported
+    # only to list them; the CaC refers to them by name.
+    cac_export_assets:
+      organizations: all
+      teams: all
+      credential_types: all
+      credentials: all
+      notification_templates: all
+      execution_environments: all
+      projects: all
+      inventory: all
+      inventory_sources: all
+      job_templates: all
+      workflow_job_templates: all
+      schedules: all
+
+  tasks:
+    - name: Export (takes a few minutes)
+      tags: export
+      block:
+        - name: Export the objects
+          ansible.controller.export: "{{ cac_export_assets }}"
+          environment:  # awxkit needs the AAP 2.5+ controller API path
+            CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: /api/controller/
+            AWXKIT_API_BASE_PATH: /api/controller/
+          register: cac_export
+
+        - name: Write the export file
+          ansible.builtin.copy:
+            content: "{{ cac_export.assets | to_nice_json(indent=1) }}\n"
+            dest: "{{ cac_export_file }}"
+            mode: "0640"
+
+    - name: Transform
+      tags: transform
+      vars:
+        cac_assets: "{{ lookup('ansible.builtin.file', cac_export_file) | from_json }}"
+        cac_data: "{{ cac_assets | aap_export_to_cac }}"
+      block:
+        - name: Copy the skeleton (playbook and task files)
+          ansible.builtin.copy:
+            src: skeleton/aap_config_as_code
+            dest: "{{ cac_output_dir }}/"
+            mode: preserve
+
+        - name: Create the vars folders
+          ansible.builtin.file:
+            path: "{{ cac_output_dir }}/aap_config_as_code/roles/deploy_{{ item }}/vars"
+            state: directory
+            mode: "0755"
+          loop: "{{ cac_data.keys() | list }}"
+
+        - name: Write the vars files
+          ansible.builtin.copy:
+            content: |
+              ---
+              # Generated from an AAP export. Names must match the objects in AAP exactly.
+              # yamllint disable rule:line-length
+              {{ {'controller_' ~ item.key: item.value} | aap_cac_yaml
+                 | regex_replace('^(controller_\w+:)', '\1  # noqa: var-naming[no-role-prefix]') }}
+            dest: "{{ cac_output_dir }}/aap_config_as_code/roles/deploy_{{ item.key }}/vars/main.yml"
+            mode: "0644"
+          loop: "{{ cac_data | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}: {{ item.value | length }}"
+
+        - name: Show what must exist in AAP by hand (never in Git)
+          ansible.builtin.debug:
+            msg:
+              credentials: "{{ cac_assets.credentials | default([]) | map(attribute='name') | unique }}"
+              notification_templates: "{{ cac_assets.notification_templates | default([]) | map(attribute='name') }}"

@@ -1,0 +1,5 @@
+---
+# Connection settings, filled at run time from the AAP credential on the
+# job template. No URL or secrets here: the repo may be public.
+controller_host: "{{ aap_hostname }}"
+controller_validate_certs: "{{ aap_validate_certs | default(true) }}"

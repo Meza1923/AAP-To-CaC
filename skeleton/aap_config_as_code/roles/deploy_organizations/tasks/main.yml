@@ -1,0 +1,10 @@
+---
+# Makes AAP match the entries in vars/main.yml: each entry holds the module
+# options, passed as they are. Unlisted objects and fields stay unchanged.
+# default_environment is left out here: default_environment.yml sets it once
+# the execution environments exist.
+- name: Ensure AAP organizations are configured
+  ansible.controller.organization: "{{ item | combine(cac_auth, {'default_environment': omit}) }}"
+  loop: "{{ controller_organizations }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"
