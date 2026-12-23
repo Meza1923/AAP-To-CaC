@@ -2,7 +2,7 @@
 # Round-trip test data. Creates (cac_fixture_state=present, default) or deletes
 # (cac_fixture_state=absent) a set of cactest-a2c-* objects covering every kind
 # the transform generates, plus the manual objects they refer to.
-# Connection: CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD,
+# Connection: CONTROLLER_HOST, CONTROLLER_OAUTH_TOKEN,
 # CONTROLLER_VERIFY_SSL in the environment.
 - name: Round-trip test fixtures
   hosts: localhost

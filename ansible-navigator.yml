@@ -15,8 +15,7 @@ ansible-navigator:
     environment-variables:
       pass:
         - CONTROLLER_HOST
-        - CONTROLLER_USERNAME
-        - CONTROLLER_PASSWORD
+        - CONTROLLER_OAUTH_TOKEN
         - CONTROLLER_VERIFY_SSL
   mode: stdout
   color:
