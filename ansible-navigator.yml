@@ -1,0 +1,28 @@
+---
+# Run the playbooks inside an AAP execution environment: it already has
+# ansible-core, awxkit, ansible.controller and ansible.platform.
+#   ansible-navigator run aap_to_cac.yml
+ansible-navigator:
+  execution-environment:
+    # Any EE with awxkit, ansible.controller and ansible.platform works,
+    # e.g. registry.redhat.io/ansible-automation-platform-25/ee-supported-rhel9
+    # (podman login registry.redhat.io first, and set pull policy to missing).
+    image: localhost/aap-migration-ee:2.7
+    pull:
+      policy: never
+    container-options:
+      - --cgroup-manager=cgroupfs  # this host: systemd cgroups fail in podman
+    environment-variables:
+      pass:
+        - CONTROLLER_HOST
+        - CONTROLLER_USERNAME
+        - CONTROLLER_PASSWORD
+        - CONTROLLER_VERIFY_SSL
+  mode: stdout
+  color:
+    enable: false  # plain logs for tests/roundtrip.sh
+  playbook-artifact:
+    enable: false
+  logging:
+    level: warning
+    file: /tmp/ansible-navigator.log

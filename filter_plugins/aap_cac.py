@@ -134,21 +134,27 @@ def _entry(kind, fields, o):
     return e
 
 
-def _keep(key, o):
+def _keep(key, o, exclude):
     if o.get("name") in BUILTIN:
         return False
+    if exclude and key in ("job_templates", "projects") and re.search(exclude, o.get("name", ""), re.I):
+        return False  # the CaC's own job and project: created by hand, never managed by the CaC
     if key == "schedules":
-        return (o.get("unified_job_template") or {}).get("type") not in (None, "system_job_template")
+        ujt = o.get("unified_job_template") or {}
+        if exclude and ujt.get("type") in ("job_template", "project") and re.search(exclude, ujt.get("name", ""), re.I):
+            return False
+        return ujt.get("type") not in (None, "system_job_template")
     if key == "inventory_sources":
         return o.get("source") != "constructed"
     return True
 
 
-def aap_export_to_cac(assets):
+def aap_export_to_cac(assets, exclude=""):
+    """exclude: regex (case-insensitive); job templates and projects whose name matches are skipped."""
     data = {}
     for kind, key, fields in KINDS:
         if key:
-            data[kind] = [_entry(kind, fields, o) for o in assets.get(key, []) if _keep(key, o)]
+            data[kind] = [_entry(kind, fields, o) for o in assets.get(key, []) if _keep(key, o, exclude)]
     labels = {(lbl["name"], _org(lbl)) for key in ("job_templates", "workflow_job_templates")
               for o in assets.get(key, []) for lbl in o.get("related", {}).get("labels", [])}
     data["labels"] = [{"name": n, "state": "present", "organization": org}
