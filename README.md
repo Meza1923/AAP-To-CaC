@@ -24,11 +24,16 @@ so nothing is installed on your machine.
 Needs `ansible-navigator` and `podman`. Then set the connection:
 
 ```bash
-export CONTROLLER_HOST=https://<aap-url> CONTROLLER_USERNAME=<user> \
-       CONTROLLER_PASSWORD=<password> CONTROLLER_VERIFY_SSL=true
+export CONTROLLER_HOST=https://<aap-url> CONTROLLER_VERIFY_SSL=true
+read -rsp 'AAP token: ' CONTROLLER_OAUTH_TOKEN && export CONTROLLER_OAUTH_TOKEN
 ```
 
-`ansible-navigator.yml` passes these four variables into the container.
+`ansible-navigator.yml` passes these three variables into the container.
+
+**Token.** In AAP, open your user (top right) and create an API token on its
+**Tokens** tab. Scope **Read** is enough for the export; the test and running
+the output need **Write**. `read -rs` keeps the token out of files and shell
+history.
 
 **Execution environment.** `ansible-navigator.yml` uses the local image
 `localhost/aap-migration-ee:2.7`. Any EE works if it contains `awxkit`,
@@ -41,7 +46,8 @@ matches your AAP.
 
 ```bash
 ansible-navigator run aap_to_cac.yml                    # export (~5 min) + transform
-ansible-navigator run aap_to_cac.yml --tags transform   # transform the last export again
+ansible-navigator run aap_to_cac.yml --tags export      # export only: refresh export/aap_export.json
+ansible-navigator run aap_to_cac.yml --tags transform   # transform only: rebuild output/ from the last export
 ```
 
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
@@ -94,14 +100,15 @@ might hold secrets.
 
 The same way as Activity 2: a job template with an AAP credential, in an
 execution environment with `ansible.controller` and `ansible.platform`.
-Outside AAP, from this folder:
+Outside AAP, from this folder, with a token (scope Write):
 
 ```bash
 ansible-navigator run output/aap_config_as_code/deploy_main.yaml \
-  -e aap_hostname=https://<aap-url> -e aap_username=<user> -e aap_password=<password>
+  -e aap_hostname="$CONTROLLER_HOST" -e cac_token="$CONTROLLER_OAUTH_TOKEN"
 ```
 
-Or `-e cac_token=<token>` instead of user and password, to use an existing token.
+Without `cac_token`, it logs in with `aap_username` and `aap_password` (what
+the AAP credential of the job template gives) and uses a temporary token.
 
 The CaC only creates and updates; it deletes an object only when its entry
 says `state: absent`. A workflow with an approval node reports `changed` on
@@ -116,9 +123,8 @@ both outputs are identical. Then it deletes the test objects (`KEEP=1` keeps
 them). Logs: `tests/work/<step>.log`.
 
 ```bash
-# AAP on OpenShift: read the admin password from its secret
-export CONTROLLER_HOST=https://<aap-url> CONTROLLER_USERNAME=admin CONTROLLER_VERIFY_SSL=false
-export CONTROLLER_PASSWORD="$(oc get secret aap-admin-password -n aap -o jsonpath='{.data.password}' | base64 -d)"
+export CONTROLLER_HOST=https://<aap-url> CONTROLLER_VERIFY_SSL=false
+read -rsp 'AAP token: ' CONTROLLER_OAUTH_TOKEN && export CONTROLLER_OAUTH_TOKEN   # scope Write
 tests/roundtrip.sh
 ```
 

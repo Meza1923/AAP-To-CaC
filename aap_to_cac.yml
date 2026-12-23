@@ -2,11 +2,12 @@
 # Export AAP with ansible.controller.export and turn the export into a CaC
 # tree in the Activity 2 layout (skeleton/ plus generated vars/main.yml files).
 #   ansible-navigator run aap_to_cac.yml                    # export + transform
-#   ansible-navigator run aap_to_cac.yml --tags transform   # reuse the last export
+#   ansible-navigator run aap_to_cac.yml --tags export      # export only
+#   ansible-navigator run aap_to_cac.yml --tags transform   # transform the last export
 # The filters aap_export_to_cac and aap_cac_yaml are Python, in
 # filter_plugins/aap_cac.py (loaded through ansible.cfg).
-# Connection: CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD,
-# CONTROLLER_VERIFY_SSL in the environment.
+# Connection: CONTROLLER_HOST, CONTROLLER_OAUTH_TOKEN and CONTROLLER_VERIFY_SSL
+# in the environment.
 - name: AAP to Configuration as Code
   hosts: localhost
   connection: local

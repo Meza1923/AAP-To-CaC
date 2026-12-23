@@ -3,7 +3,7 @@
 # and transform (A), delete them, apply A, apply A again (must change
 # nothing), undo a manual change, export and transform again (B), and check
 # that A and B are identical. Deletes the test objects at the end (KEEP=1 keeps).
-# Runs in the EE of ansible-navigator.yml. Needs CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD, CONTROLLER_VERIFY_SSL.
+# Runs in the EE of ansible-navigator.yml. Needs CONTROLLER_HOST, CONTROLLER_OAUTH_TOKEN, CONTROLLER_VERIFY_SSL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 W=tests/work; rm -rf "$W"; mkdir -p "$W"
@@ -14,10 +14,9 @@ ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"
   \"projects\": [\"$P-project\"], \"inventory\": [\"$P-inv\", \"$P-smart\"],
   \"inventory_sources\": [\"$P-src\"], \"job_templates\": [\"$P-jt\"],
   \"workflow_job_templates\": [\"$P-wf\"], \"schedules\": [\"$P-sched\", \"$P-src-sched\"]}}"
-# What AAP's credential would inject into the generated playbook.
+# How the generated playbook connects: an existing token (cac_token).
 AUTH='{"aap_hostname": "{{ lookup(\"env\", \"CONTROLLER_HOST\") }}",
-  "aap_username": "{{ lookup(\"env\", \"CONTROLLER_USERNAME\") }}",
-  "aap_password": "{{ lookup(\"env\", \"CONTROLLER_PASSWORD\") }}",
+  "cac_token": "{{ lookup(\"env\", \"CONTROLLER_OAUTH_TOKEN\") }}",
   "aap_validate_certs": "{{ lookup(\"env\", \"CONTROLLER_VERIFY_SSL\") | default(true, true) | bool }}"}'
 
 N=0
@@ -36,7 +35,7 @@ echo "== 2. export + transform (A)";    export_transform a
 echo "== 3. delete the managed objects"; run tests/fixtures.yml -e cac_fixture_state=absent
 echo "== 4. apply A (recovery)";        apply
 echo "== 5. apply A again";             apply
-echo "   tasks that changed (expected: token create/delete, workflow with approval node):"
+echo "   tasks that changed (expected: only the workflow with an approval node):"
 awk '/^TASK/ {t=$0} /changed: \[/ && t {sub(/ \**$/, "", t); print "   " t; t=""}' "$W/$N.log"
 echo "== 6. drift: change a description by hand, apply A"
 cat >"$W/drift.yml" <<PB
