@@ -1,8 +1,10 @@
 ---
 # Export AAP with ansible.controller.export and turn the export into a CaC
 # tree in the Activity 2 layout (skeleton/ plus generated vars/main.yml files).
-#   ansible-playbook aap_to_cac.yml                    # export + transform
-#   ansible-playbook aap_to_cac.yml --tags transform   # reuse the last export
+#   ansible-navigator run aap_to_cac.yml                    # export + transform
+#   ansible-navigator run aap_to_cac.yml --tags transform   # reuse the last export
+# The filters aap_export_to_cac and aap_cac_yaml are Python, in
+# filter_plugins/aap_cac.py (loaded through ansible.cfg).
 # Connection: CONTROLLER_HOST, CONTROLLER_USERNAME, CONTROLLER_PASSWORD,
 # CONTROLLER_VERIFY_SSL in the environment.
 - name: AAP to Configuration as Code
@@ -13,6 +15,10 @@
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
     cac_export_file: "{{ playbook_dir }}/export/aap_export.json"
     cac_output_dir: "{{ playbook_dir }}/output"
+    # Job templates and projects whose name matches this regex (any case) are not
+    # generated (nor their schedules): the CaC must not manage its own job.
+    # Set to "" to keep them all.
+    cac_exclude_regex: cac
     # Every kind except users (out of scope) and applications (gateway in 2.5+).
     # Credentials and notification templates hold secrets: they are exported
     # only to list them; the CaC refers to them by name.
@@ -51,7 +57,7 @@
       tags: transform
       vars:
         cac_assets: "{{ lookup('ansible.builtin.file', cac_export_file) | from_json }}"
-        cac_data: "{{ cac_assets | aap_export_to_cac }}"
+        cac_data: "{{ cac_assets | aap_export_to_cac(cac_exclude_regex) }}"
       block:
         - name: Copy the skeleton (playbook and task files)
           ansible.builtin.copy:

@@ -4,33 +4,83 @@ Export a running Ansible Automation Platform with `ansible.controller.export`
 and turn the export into Configuration as Code in the layout of the workshop's
 Activity 2.
 
+## How it works
+
+```
+AAP ──export──▶ export/aap_export.json ──transform──▶ output/aap_config_as_code/
+```
+
+1. **export**: `ansible.controller.export` reads every object (except secrets)
+   from the AAP API and saves it as `export/aap_export.json`.
+2. **transform**: the Python filters in `filter_plugins/aap_cac.py` turn the
+   export into one `vars/main.yml` per kind, and the playbook adds them to a
+   copy of `skeleton/aap_config_as_code/`.
+
+Both steps run inside an AAP execution environment through `ansible-navigator`,
+so nothing is installed on your machine.
+
+## Setup
+
+Needs `ansible-navigator` and `podman`. Then set the connection:
+
 ```bash
-ansible-playbook aap_to_cac.yml                    # export (~5 min) + transform
-ansible-playbook aap_to_cac.yml --tags transform   # transform the last export again
+export CONTROLLER_HOST=https://<aap-url> CONTROLLER_USERNAME=<user> \
+       CONTROLLER_PASSWORD=<password> CONTROLLER_VERIFY_SSL=true
+```
+
+`ansible-navigator.yml` passes these four variables into the container.
+
+**Execution environment.** `ansible-navigator.yml` uses the local image
+`localhost/aap-migration-ee:2.7`. Any EE works if it contains `awxkit`,
+`ansible.controller` and `ansible.platform`. To use another, change `image:`
+(and set `pull: policy: missing` to download it, after `podman login` for
+`registry.redhat.io`). Best: an EE whose `ansible.controller` version
+matches your AAP.
+
+## Usage
+
+```bash
+ansible-navigator run aap_to_cac.yml                    # export (~5 min) + transform
+ansible-navigator run aap_to_cac.yml --tags transform   # transform the last export again
 ```
 
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
+Add `-e cac_output_dir=<folder>` to write elsewhere; the folder must be inside
+this project, because `ansible-navigator` mounts only the project folder into
+the container.
+
+Job templates and projects whose name matches `cac_exclude_regex` (default
+`cac`, any case: `CaC`, `CAC`...) are not generated, nor their schedules: the CaC must
+never manage its own job and project (see Activity 2). Give your CaC job and
+project such a name, or set another regex, e.g. `-e cac_exclude_regex='^cac-'`;
+`-e cac_exclude_regex=` keeps everything.
+
+At the end the playbook lists the credentials and notification templates the
+CaC refers to: create them by hand before running the CaC.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `aap_to_cac.yml` | The playbook: export to `export/aap_export.json`, then write the output. |
-| `filter_plugins/aap_cac.py` | Turns the export into the data of the vars files. |
+| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML. |
+| `ansible.cfg` | Loads the filters from `filter_plugins/`. |
+| `ansible-navigator.yml` | The execution environment and settings for `ansible-navigator run`. |
 | `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml`, `controller_vars.yml`, and one small task file per kind. |
 | `tests/` | Round-trip test on a live AAP. |
 
 Only the `roles/deploy_<kind>/vars/main.yml` files are generated. Each entry
 holds the options of its module, and the task passes the entry to the module
-as is. Kinds, in deploy order: credential types, organizations, teams, labels,
-execution environments, projects, inventories, inventory sources, job
-templates, workflow job templates (with their nodes), schedules.
+as is. All fields are kept, including those equal to AAP defaults, so a run
+also undoes manual changes. Kinds, in deploy order: credential types,
+organizations, teams, labels, execution environments, projects, inventories,
+inventory sources, job templates, workflow job templates (with their nodes),
+schedules.
 
 ## Not generated
 
 - **Credentials and notification templates**: they hold secrets. The CaC refers
-  to them by name, so they must exist in AAP first. The playbook lists them at
-  the end.
+  to them by name, so they must exist in AAP first.
 - **Survey password defaults** and **host_config_key**: secrets, set them by hand.
 - **Users, hosts and groups**: out of scope.
 - **Built-in objects**: `Default` organization, `Demo *` objects, built-in
@@ -44,30 +94,41 @@ might hold secrets.
 
 The same way as Activity 2: a job template with an AAP credential, in an
 execution environment with `ansible.controller` and `ansible.platform`.
-Outside AAP:
-`ansible-playbook output/aap_config_as_code/deploy_main.yaml -e aap_hostname=... -e aap_username=... -e aap_password=...`
-(or `-e cac_token=...` to use an existing token).
+Outside AAP, from this folder:
+
+```bash
+ansible-navigator run output/aap_config_as_code/deploy_main.yaml \
+  -e aap_hostname=https://<aap-url> -e aap_username=<user> -e aap_password=<password>
+```
+
+Or `-e cac_token=<token>` instead of user and password, to use an existing token.
 
 The CaC only creates and updates; it deletes an object only when its entry
 says `state: absent`. A workflow with an approval node reports `changed` on
 every run (a quirk of the module); all other objects are idempotent.
-
-## Setup
-
-```bash
-python3.12 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-export CONTROLLER_HOST=https://<aap-url> CONTROLLER_USERNAME=<user> \
-       CONTROLLER_PASSWORD=<password> CONTROLLER_VERIFY_SSL=true
-```
-
-`ansible.controller` and `ansible.platform` must be installed. `ansible.platform`
-is not on public Galaxy: get both from Automation Hub, or copy them from the
-AAP execution environment into `collections/` (not committed).
 
 ## Test
 
 `tests/roundtrip.sh` uses only objects named `cactest-a2c-*`: it creates them,
 exports and transforms them, deletes them, rebuilds them from the generated
 CaC, applies again, undoes a manual change, exports again, and checks that
-both outputs are identical. Then it deletes the test objects (`KEEP=1` keeps them).
+both outputs are identical. Then it deletes the test objects (`KEEP=1` keeps
+them). Logs: `tests/work/<step>.log`.
+
+```bash
+# AAP on OpenShift: read the admin password from its secret
+export CONTROLLER_HOST=https://<aap-url> CONTROLLER_USERNAME=admin CONTROLLER_VERIFY_SSL=false
+export CONTROLLER_PASSWORD="$(oc get secret aap-admin-password -n aap -o jsonpath='{.data.password}' | base64 -d)"
+tests/roundtrip.sh
+```
+
+## Troubleshooting
+
+- **`crun: systemd failed to install eBPF device filter`**: podman cannot use
+  systemd cgroups on this host. `ansible-navigator.yml` already passes
+  `--cgroup-manager=cgroupfs`; remove that line on hosts that don't need it.
+- **`ansible-navigator` fails with `undefined symbol: sqlite3_deserialize`**:
+  the system `sqlite-libs` is older than Python needs. Run `dnf update sqlite-libs`.
+- **Export fails with 404 or `no attribute`**: on AAP 2.5 and later the
+  controller API is under `/api/controller/`. The playbook sets this; keep the
+  `environment:` lines of the export task if you change it.
