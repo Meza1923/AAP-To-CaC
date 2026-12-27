@@ -5,7 +5,7 @@
 ansible-navigator:
   execution-environment:
     # Any EE with awxkit, ansible.controller and ansible.platform works,
-    # e.g. registry.redhat.io/ansible-automation-platform-25/ee-supported-rhel9
+    # e.g. registry.redhat.io/ansible-automation-platform-27/ee-supported-rhel9
     # (podman login registry.redhat.io first, and set pull policy to missing).
     image: localhost/aap-migration-ee:2.7
     pull:

@@ -48,6 +48,12 @@
             AWXKIT_API_BASE_PATH: /api/controller/
           register: cac_export
 
+        - name: Create the export folder
+          ansible.builtin.file:
+            path: "{{ cac_export_file | dirname }}"
+            state: directory
+            mode: "0750"
+
         - name: Write the export file
           ansible.builtin.copy:
             content: "{{ cac_export.assets | to_nice_json(indent=1) }}\n"
