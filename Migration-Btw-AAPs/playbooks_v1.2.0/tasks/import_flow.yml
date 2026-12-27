@@ -1,0 +1,222 @@
+---
+# The import, shared by import.yml, fast-import.yml, first-import.yml and fast-first-import.yml (they
+# differ only in their variables). Steps:
+#   1. preflight, manifest check, record of B's pre-existing objects
+#   2. plan: decide every object (imports nothing)
+#   3. create the types up to projects
+#   4. playbook check: wait for the projects' sync on B, leave out job templates whose playbook is not
+#      on B, and decide job templates, workflows and schedules again (tasks/project_playbooks.yml)
+#   5. create the remaining types; if B refused objects, decide job templates, workflows and schedules
+#      again without them; create the workflows; then restore relationships (schedules last)
+#   6. restore the input inventories of constructed inventories (tasks/import_constructed.yml), and
+#      attach the labels awxkit leaves off (tasks/import_labels.yml)
+#   7. write the report; fail at the end if anything failed (import_failures)
+# A type that B partly refuses no longer stops the run: the other objects, the later types and the
+# restore pass still run, and the errors are in the report.
+#
+# Phased import: import_create and import_restore turn the create pass and the relationships pass
+# (restore, schedules, constructed inventory inputs) on or off, and import_order chooses the types.
+# For example: three runs with import_restore=false and part of the types each, then one run with
+# import_create=false for every type. import_state_file records, per export, which types were created
+# and which objects B refused, so a later run never links anything to an object that isn't on B.
+# A relationships-only run stops if a type in import_order was never created (import_force_restore
+# overrides that, for example for types imported before the state file existed).
+- name: Check the bastion and destination settings
+  ansible.builtin.include_tasks: preflight.yml
+  vars:
+    preflight_side: destination (B)
+    preflight_host: "{{ destination_host }}"
+    preflight_token: "{{ destination_token }}"
+
+- name: Verify the transferred export before changing anything on B
+  ansible.builtin.include_tasks: verify_manifest.yml
+
+- name: Require at least one of the two passes
+  ansible.builtin.assert:
+    that: import_create | bool or import_restore | bool
+    fail_msg: "import_create and import_restore are both false: nothing to do."
+    quiet: true
+
+- name: Look for the state of earlier runs of this export
+  ansible.builtin.stat:
+    path: "{{ import_state_file }}"
+  register: import_state_stat
+
+- name: Load the state of earlier runs (a state of another export is not used)
+  ansible.builtin.set_fact:
+    import_state: >-
+      {{ loaded if loaded.export_created_utc | default('') == import_manifest.created_utc
+         else {'export_created_utc': import_manifest.created_utc, 'created_types': [], 'refused': {}} }}
+    import_state_was_other_export: "{{ loaded | length > 0 and loaded.export_created_utc | default('') != import_manifest.created_utc }}"
+  vars:
+    loaded: "{{ (lookup('ansible.builtin.file', import_state_file) | from_json) if import_state_stat.stat.exists else {} }}"
+
+- name: Set the types this run creates, and what earlier runs recorded
+  ansible.builtin.set_fact:
+    import_run_create_types: >-
+      {{ (import_order | reject('equalto', 'schedules') | reject('in', import_skip_types) | list) if import_create | bool else [] }}
+    import_refused_earlier: "{{ import_state.refused }}"
+
+- name: Show the passes of this run
+  ansible.builtin.debug:
+    msg: >-
+      This run: {{ 'objects and relationships' if (import_create | bool and import_restore | bool)
+      else ('objects only (create pass)' if import_create | bool else 'relationships only (restore pass)') }}
+      for {{ import_order | reject('in', import_skip_types) | list }}.
+      Types created by earlier runs of this export: {{ import_state.created_types }}.
+      {{ 'The state file belonged to another export and is started again.' if import_state_was_other_export | bool else '' }}
+
+- name: Stop a relationships-only run if a type was never created
+  ansible.builtin.assert:
+    that: never_created | length == 0 or import_force_restore | bool
+    fail_msg: >-
+      Relationships-only run, but these types were never created for this export: {{ never_created }}.
+      Run them first with import_restore=false, or add -e import_force_restore=true if they were
+      imported before the state file existed ({{ import_state_file }}).
+    quiet: true
+  vars:
+    never_created: >-
+      {{ import_order | reject('equalto', 'schedules') | reject('in', import_skip_types) | list
+         | difference(import_state.created_types) }}
+  when: not import_create | bool
+
+- name: Record what exists on B before the migration, or load that record
+  ansible.builtin.include_tasks: destination_preexisting.yml
+
+- name: Plan the import across all types (decides what is imported, imports nothing)
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ import_plan_order | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: plan
+
+- name: Create the types that come before the playbook check
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ import_order | select('in', import_before_playbook_check) | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: create
+  when: import_create | bool
+
+# Also when only workflows or schedules are in this run (a phased import): what they need depends on
+# which job templates B can hold. The check only reads from B.
+- name: Check the job templates' playbooks against their projects on B
+  ansible.builtin.include_tasks: project_playbooks.yml
+  when: >-
+    import_playbook_check | bool
+    and ['job_templates', 'workflow_job_templates', 'schedules'] | intersect(import_order) | length > 0
+
+- name: Decide again the job templates, workflows and schedules after the playbook check
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ ['job_templates', 'workflow_job_templates', 'schedules'] | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: plan
+    import_replan: true
+  when: import_playbook_skips.job_templates | default({}) | length > 0
+
+- name: Create the remaining types one at a time (workflows after the next step)
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: >-
+    {{ import_order | reject('in', import_before_playbook_check) | reject('in', ['workflow_job_templates', 'schedules'])
+       | reject('in', import_skip_types) | list }}
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: create
+  when: import_create | bool
+
+# If B refused objects in a create pass, decide again what depends on them before workflows are
+# created, so a workflow node never points to a job template that isn't on B.
+- name: Decide again the job templates, workflows and schedules without the objects B refused
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ ['job_templates', 'workflow_job_templates', 'schedules'] | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: plan
+    import_replan: true
+  when: import_refused | default({}) | dict2items | map(attribute='value') | flatten | length > 0
+
+- name: Create the workflows
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ ['workflow_job_templates'] | select('in', import_order) | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: create
+  when: import_create | bool
+
+- name: Save the state for later runs of this export (types created, objects B refused)
+  ansible.builtin.copy:
+    content: "{{ state | to_nice_json }}\n"
+    dest: "{{ import_state_file }}"
+    mode: '0600'
+  vars:
+    state:
+      export_created_utc: "{{ import_manifest.created_utc }}"
+      updated_utc: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      created_types: "{{ (import_state.created_types + import_run_create_types) | unique }}"
+      refused: >-
+        {%- set ns = namespace(map=import_state.refused) -%}
+        {%- for t in import_run_create_types -%}
+          {%- set ns.map = ns.map | combine({t: (import_refused | default({})).get(t, [])}) -%}
+        {%- endfor -%}
+        {{ ns.map }}
+  when: import_create | bool
+
+- name: Restore relationships one type at a time and import schedules last
+  ansible.builtin.include_tasks: import_resource.yml
+  loop: "{{ import_order | reject('in', import_skip_types) | list }}"
+  loop_control:
+    loop_var: resource
+    label: "{{ resource }}"
+  vars:
+    import_phase: restore
+  when: import_restore | bool
+
+- name: Restore the input inventories of constructed inventories
+  ansible.builtin.include_tasks: import_constructed.yml
+  when: import_restore | bool and 'inventory' in import_order
+
+- name: Attach the labels the import left off (a label already on B is not attached by awxkit)
+  ansible.builtin.include_tasks: import_labels.yml
+  when: import_restore | bool and ['job_templates', 'workflow_job_templates', 'inventory'] | intersect(import_order) | length > 0
+
+- name: Save the list of objects left out of the import, and the failures
+  ansible.builtin.copy:
+    content: >-
+      {{ {'skipped_types': import_skip_types, 'skipped_objects': import_skipped | default({}),
+          'removed_references': import_dropped_references | default({}),
+          'failures': import_failures | default([])} | to_nice_json }}
+    dest: "{{ import_report_file }}"
+    mode: '0600'
+
+- name: Show what was left out of the import
+  ansible.builtin.debug:
+    msg: >-
+      {{ import_title | default('Import') }} finished ({{ 'objects and relationships' if (import_create | bool and import_restore | bool)
+      else ('objects only' if import_create | bool else 'relationships only') }}). Not imported: types {{ import_skip_types }}, and
+      {{ import_skipped | default({}) | dict2items | map(attribute='value') | map('length') | sum }} objects
+      and removed {{ import_dropped_references | default({}) | dict2items | map(attribute='value') | map('length') | sum }}
+      references to objects that are not on B (names and reasons in {{ import_report_file }}), skipped per type:
+      {{ dict(import_skipped | default({}) | list
+              | zip(import_skipped | default({}) | dict2items | map(attribute='value') | map('length'))) }}
+
+- name: Fail if B refused anything (the rest was imported)
+  ansible.builtin.fail:
+    msg: >-
+      B refused part of the import in {{ import_failures | length }} step(s):
+      {{ import_failures | map(attribute='pass') | zip(import_failures | map(attribute='type')) | map('join', ' ') | list }}.
+      Everything else was imported. The errors are under "failures" in {{ import_report_file }}.
+      Fix the cause (on A, or on B), then run the import again: it is safe to re-run.
+  when: import_failures | default([]) | length > 0

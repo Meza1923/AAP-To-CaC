@@ -1,0 +1,25 @@
+---
+- name: "Export from A: {{ resource }}"
+  ansible.controller.export:
+    organizations: "{{ ['all'] if resource == 'organizations' else omit }}"
+    teams: "{{ ['all'] if resource == 'teams' else omit }}"
+    credential_types: "{{ ['all'] if resource == 'credential_types' else omit }}"
+    credentials: "{{ ['all'] if resource == 'credentials' else omit }}"
+    execution_environments: "{{ ['all'] if resource == 'execution_environments' else omit }}"
+    notification_templates: "{{ ['all'] if resource == 'notification_templates' else omit }}"
+    projects: "{{ ['all'] if resource == 'projects' else omit }}"
+    inventory: "{{ ['all'] if resource == 'inventory' else omit }}"
+    inventory_sources: "{{ ['all'] if resource == 'inventory_sources' else omit }}"
+    job_templates: "{{ ['all'] if resource == 'job_templates' else omit }}"
+    workflow_job_templates: "{{ ['all'] if resource == 'workflow_job_templates' else omit }}"
+    schedules: "{{ ['all'] if resource == 'schedules' else omit }}"
+  register: resource_export
+  no_log: "{{ hide_output }}"
+
+- name: "Save to JSON: {{ resource }}"
+  ansible.builtin.copy:
+    content: "{{ resource_export.assets | to_nice_json }}\n"
+    dest: "{{ export_dir }}/{{ resource }}.json"
+    mode: '0600'
+  diff: false
+  no_log: true

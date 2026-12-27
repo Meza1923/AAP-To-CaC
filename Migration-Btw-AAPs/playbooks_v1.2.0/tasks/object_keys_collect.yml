@@ -1,0 +1,20 @@
+---
+# Called once per exported type from destination_preexisting.yml (loop_var: export_result).
+# With collect_orgs set, collects only the objects of those organizations into new_org_keys.
+- name: "Compute keys for B's {{ export_result.item }}"
+  ansible.builtin.include_tasks: object_keys.yml
+  vars:
+    keys_resource: "{{ export_result.item }}"
+    keys_objects: "{{ export_result.assets[export_result.item] | default([]) }}"
+
+- name: "Collect keys for B's {{ export_result.item }}"
+  when: collect_orgs is not defined
+  ansible.builtin.set_fact:
+    destination_keys: "{{ destination_keys | default({}) | combine({export_result.item: object_keys | map(attribute='key') | list}) }}"
+
+- name: "Collect keys for B's {{ export_result.item }} in {{ collect_orgs | default([]) | join(', ') }}"
+  when: collect_orgs is defined
+  ansible.builtin.set_fact:
+    new_org_keys: >-
+      {{ new_org_keys | default({}) | combine({export_result.item:
+           object_keys | selectattr('organization', 'in', collect_orgs) | map(attribute='key') | list}) }}

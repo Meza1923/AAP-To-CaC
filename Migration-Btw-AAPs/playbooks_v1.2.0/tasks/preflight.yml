@@ -1,0 +1,32 @@
+---
+# Checks the bastion before any API call. Expects preflight_side (A or B),
+# preflight_host and preflight_token.
+- name: "Require the {{ preflight_side }} controller URL and token"
+  ansible.builtin.assert:
+    that:
+      - preflight_host | default('') | length > 0
+      - preflight_host is match('^https://')
+      - preflight_host is not search('/api')
+      - preflight_token | default('') | length > 0
+    fail_msg: >-
+      Set the {{ preflight_side }} gateway origin in the playbook (https://host, no /api path)
+      and its administrator API token in the vault file under vars/.
+    quiet: true
+  no_log: true
+
+- name: Check that awxkit is installed for the Python running Ansible
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - -c
+      - import awxkit
+  changed_when: false
+  register: awxkit_check
+  failed_when: false
+
+- name: Stop if awxkit is missing
+  ansible.builtin.fail:
+    msg: >-
+      awxkit is not importable by {{ ansible_playbook_python }}. Install it into that
+      Python (for example: {{ ansible_playbook_python }} -m pip install awxkit==<version>).
+  when: awxkit_check.rc != 0

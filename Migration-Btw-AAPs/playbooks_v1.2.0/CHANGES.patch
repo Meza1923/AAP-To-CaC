@@ -1,0 +1,636 @@
+--- a/collections/requirements.yml
++++ b/collections/requirements.yml
+@@ -1,7 +1,11 @@
+ ---
+ # Install on each bastion: ansible-galaxy collection install -r collections/requirements.yml
+-# From Automation Hub (configure its token in ansible.cfg). Pin to the version
+-# that ships with your AAP release.
++# From Automation Hub (configure its token in ansible.cfg), or offline from the tarballs in
++# offline-package/bundle (see offline-package/INSTALL.md). Pin to the versions that ship with
++# your AAP release. The ee-supported-rhel9 2.7 image already contains both.
+ collections:
+   - name: ansible.controller
+     version: '>=4.8.0,<4.9.0'
++  # teams.yml and the organization/team steps (AAP 2.5+ gateway). Needs ansible-core 2.16+.
++  - name: ansible.platform
++    version: '>=2.7.0,<2.8.0'
+--- a/export.yml
++++ b/export.yml
+@@ -6,7 +6,8 @@
+   connection: local
+   gather_facts: false
+   vars_files:
+-    - vars/source_vault.yml
++    # Override with -e source_vault_file=/secure/source_vault.yml to keep secrets outside this directory.
++    - "{{ source_vault_file | default('vars/source_vault.yml') }}"
+   vars:
+     ansible_python_interpreter: "{{ ansible_playbook_python }}"
+     # A's gateway origin, without an /api path.
+@@ -15,14 +16,24 @@
+     source_token: "{{ vault_source_token }}"
+     source_api_prefix: /api/controller/
+     source_validate_certs: true
+-    # Used only when phase_two_enabled is true: this bastion SSHes to A's all-in-one host
+-    # with its own SSH key or agent.
++    # Where A's controller runs, used only when phase_two_enabled is true:
++    #   containerized: SSH to A's all-in-one host, then podman exec (source_ssh_*, source_podman_container)
++    #   openshift:     oc exec from this bastion into A's controller task pod (source_oc_*)
++    source_platform: containerized
++    # containerized only: this bastion SSHes to A's all-in-one host with its own SSH key or agent.
+     source_ssh_host: aap-old.example.internal
+     # The account that installed AAP (it owns the rootless Podman containers).
+     source_ssh_user: aap
+     source_podman_container: automation-controller-task
+-    # true decrypts credential secrets on A (needs SSH to source_ssh_host).
++    # openshift only: uses the bastion's current oc login (or KUBECONFIG).
++    source_oc_namespace: aap
++    source_oc_deployment: aap-controller-task
++    source_oc_container: aap-controller-task
++    # true decrypts credential secrets on A and saves credentials.json encrypted with ansible-vault.
+     phase_two_enabled: false
++    # Vault password file used to encrypt credentials.json (phase two). Use the same file as
++    # --vault-password-file, so import.yml can read it.
++    migration_vault_password_file: "{{ lookup('ansible.builtin.env', 'ANSIBLE_VAULT_PASSWORD_FILE') }}"
+     export_dir: "{{ playbook_dir }}/artifacts"
+     # true shows module output. It can print variables, so use it only for troubleshooting.
+     migration_debug: false
+@@ -80,6 +91,10 @@
+       ansible.builtin.include_tasks: tasks/decrypt_credentials.yml
+       when: phase_two_enabled | bool
+ 
++    - name: Export the teams' permissions and custom role definitions (read-only)
++      ansible.builtin.include_tasks: tasks/export_team_roles.yml
++      when: export_team_roles | default(true) | bool
++
+     - name: Write manifest.json to mark the export as complete
+       ansible.builtin.copy:
+         content: "{{ manifest | to_nice_json }}\n"
+@@ -90,6 +105,7 @@
+           source_host: "{{ source_host }}"
+           created_utc: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+           secrets_decrypted: "{{ phase_two_enabled | bool }}"
++          team_roles_exported: "{{ export_team_roles | default(true) | bool }}"
+           files: "{{ export_resources | map('regex_replace', '$', '.json') | list }}"
+ 
+     - name: Show export location
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,5 +1,15 @@
+-# Export output: may contain plaintext secrets
++# Export output: may contain secrets (credentials.json and notification_templates.json are vault-encrypted)
+ artifacts/
++# Live secrets never belong here
++vars/source_vault.yml
++vars/destination_vault.yml
++vault-pass
++*.pem
++# Large offline bundle files (keep them next to the directory, not in Git)
++offline-package/bundle/*.tar.gz
++offline-package/bundle/*.rpm
++# Environment-specific results of one migration
++evidence/
+ __pycache__/
+ *.pyc
+ .DS_Store
+--- a/import.yml
++++ b/import.yml
+@@ -6,7 +6,8 @@
+   connection: local
+   gather_facts: false
+   vars_files:
+-    - vars/destination_vault.yml
++    # Override with -e destination_vault_file=/secure/destination_vault.yml to keep secrets outside this directory.
++    - "{{ destination_vault_file | default('vars/destination_vault.yml') }}"
+   vars:
+     ansible_python_interpreter: "{{ ansible_playbook_python }}"
+     # B's gateway origin, without an /api path.
+@@ -20,6 +21,22 @@
+     # Imported schedules are disabled by default so B doesn't run jobs alongside A.
+     # Enable them on B at cutover. Re-running the import disables them again.
+     import_schedules_enabled: false
++    # Types not imported here. Organizations and teams belong to B's gateway in AAP 2.5+:
++    # create them on B first (objects in organizations missing on B are skipped and reported).
++    import_skip_types: [organizations, teams]
++    # Record of what existed on B before the first migration write. Created on the first run,
++    # reused by every later run. Those objects are never overwritten.
++    import_protect_file: "{{ import_dir }}/destination-preexisting.json"
++    # Order of the planning pass. Always all types, so a partial import_order decides the same way.
++    import_plan_order: [credential_types, organizations, teams, credentials, execution_environments,
++                        notification_templates, projects, inventory, inventory_sources, job_templates,
++                        workflow_job_templates, schedules]
++    # Types recorded in import_protect_file. Always all of them, whatever import_order a run uses.
++    import_protect_types: [organizations, teams, credential_types, credentials, execution_environments,
++                           notification_templates, projects, inventory, inventory_sources, job_templates,
++                           workflow_job_templates, schedules]
++    # Names of the objects left out of the import, with the reason.
++    import_report_file: "{{ import_dir }}/import-report.json"
+     # true shows module output, which can include credential secrets. Troubleshooting only.
+     migration_debug: false
+     hide_output: "{{ not (migration_debug | bool) }}"
+@@ -37,10 +54,12 @@
+       - workflow_job_templates
+       - schedules
+   module_defaults:
+-    ansible.controller.import:
++    ansible.controller.import: &destination_controller
+       controller_host: "{{ destination_host }}"
+       controller_oauthtoken: "{{ destination_token }}"
+       validate_certs: "{{ destination_validate_certs | bool }}"
++    # Read-only: records B's pre-existing objects (tasks/destination_preexisting.yml).
++    ansible.controller.export: *destination_controller
+   environment:
+     CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: "{{ destination_api_prefix }}"
+     AWXKIT_API_BASE_PATH: "{{ destination_api_prefix }}"
+@@ -55,20 +74,50 @@
+     - name: Verify the transferred export before changing anything on B
+       ansible.builtin.include_tasks: tasks/verify_manifest.yml
+ 
++    - name: Record what exists on B before the migration, or load that record
++      ansible.builtin.include_tasks: tasks/destination_preexisting.yml
++
++    - name: Plan the import across all types (decides what is imported, imports nothing)
++      ansible.builtin.include_tasks: tasks/import_resource.yml
++      loop: "{{ import_plan_order | reject('in', import_skip_types) | list }}"
++      loop_control:
++        loop_var: resource
++        label: "{{ resource }}"
++      vars:
++        import_phase: plan
++
+     - name: Create base resources one type at a time
+       ansible.builtin.include_tasks: tasks/import_resource.yml
+-      loop: "{{ import_order | reject('equalto', 'schedules') | list }}"
++      loop: "{{ import_order | reject('equalto', 'schedules') | reject('in', import_skip_types) | list }}"
+       loop_control:
+         loop_var: resource
+         label: "{{ resource }}"
+       vars:
+-        restore_relationships: false
++        import_phase: create
+ 
+     - name: Restore relationships one type at a time and import schedules last
+       ansible.builtin.include_tasks: tasks/import_resource.yml
+-      loop: "{{ import_order }}"
++      loop: "{{ import_order | reject('in', import_skip_types) | list }}"
+       loop_control:
+         loop_var: resource
+         label: "{{ resource }}"
+       vars:
+-        restore_relationships: true
++        import_phase: restore
++
++    - name: Save the list of objects left out of the import
++      ansible.builtin.copy:
++        content: >-
++          {{ {'skipped_types': import_skip_types, 'skipped_objects': import_skipped | default({}),
++              'removed_references': import_dropped_references | default({})} | to_nice_json }}
++        dest: "{{ import_report_file }}"
++        mode: '0600'
++
++    - name: Show what was left out of the import
++      ansible.builtin.debug:
++        msg: >-
++          Import finished. Not imported: types {{ import_skip_types }}, and
++          {{ import_skipped | default({}) | dict2items | map(attribute='value') | map('length') | sum }} objects
++          and removed {{ import_dropped_references | default({}) | dict2items | map(attribute='value') | map('length') | sum }}
++          references to objects that are not on B (names and reasons in {{ import_report_file }}), skipped per type:
++          {{ dict(import_skipped | default({}) | list
++                  | zip(import_skipped | default({}) | dict2items | map(attribute='value') | map('length'))) }}
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,8 @@
++> **Start with [RUNBOOK.md](RUNBOOK.md)** for the offline procedure (preflight, export, import,
++> teams, validation, recovery), [offline-package/INSTALL.md](offline-package/INSTALL.md) for the
++> dependency bundle, and [CHANGES.md](CHANGES.md) for what changed. The sections below describe
++> the original design; where they differ, RUNBOOK.md is current.
++
+ # Controller migration from A to B through bastions
+ 
+ - **A (source):** containerized all-in-one AAP (gateway, controller, hub and EDA containers on one host).
+--- a/scripts/decrypt_credentials.py
++++ b/scripts/decrypt_credentials.py
+@@ -1,9 +1,11 @@
+-"""Fill credential secrets in an exported credentials.json, inside A's awx-manage shell.
++"""Fill credential and notification-template secrets in an export, inside A's awx-manage shell.
+ 
+-Reads the export from stdin and writes one CONTROLLER_EXPORT_JSON=<json> line to
++Reads {"credentials": [...], "notification_templates": [...]} from stdin (JSON, or JSON
++encoded as base64) and writes one CONTROLLER_EXPORT_JSON=<json> line to
+ stdout. Secrets only ever go to stdout. stderr carries credential names and errors,
+ never secret values, so the playbook can show it when something fails.
+ """
++import base64
+ import json
+ import sys
+ from copy import deepcopy
+@@ -59,9 +61,44 @@
+     return credentials, errors
+ 
+ 
++def recover_notification_templates(exported_templates, log):
++    """Fill the password-type fields of notification_configuration (SMTP password, webhook
++    password, tokens), which the export leaves empty like credential secrets."""
++    from awx.main.models import NotificationTemplate
++    from awx.main.utils import decrypt_field
++
++    templates = deepcopy(exported_templates)
++    errors = []
++    recovered = 0
++    for exported in templates:
++        organization = (exported.get('organization') or {}).get('name')
++        label = f"{exported.get('name')!r} [organization={organization!r}]"
++        try:
++            stored = NotificationTemplate.objects.get(name=exported['name'], organization__name=organization)
++        except NotificationTemplate.DoesNotExist:
++            errors.append(f'notification template not found on A: {label}')
++            continue
++        try:
++            for field, spec in stored.notification_class.init_parameters.items():
++                if spec.get('type') == 'password' and stored.notification_configuration.get(field):
++                    exported.setdefault('notification_configuration', {})[field] = decrypt_field(
++                        stored, 'notification_configuration', subfield=field)
++                    recovered += 1
++        except Exception as exc:  # report the type only, never the value
++            errors.append(f'notification decryption failed ({type(exc).__name__}): {label}')
++    log.write(f'notification templates processed: {len(templates)}, secret fields recovered: {recovered}\n')
++    return templates, errors
++
++
+ def update_export(input_file, output_file, log):
+-    assets = json.load(input_file)
++    raw = input_file.read().strip()
++    # The playbook sends base64 so Ansible can't turn the JSON into a Python repr.
++    assets = json.loads(raw if raw.startswith('{') else base64.b64decode(raw))
+     credentials, errors = recover_credentials(assets.get('credentials', []), log)
++    if 'notification_templates' in assets:
++        templates, nt_errors = recover_notification_templates(assets['notification_templates'], log)
++        errors += nt_errors
++        assets['notification_templates'] = templates
+     if errors:
+         for error in errors:
+             log.write(f'ERROR: {error}\n')
+--- a/tasks/decrypt_credentials.yml
++++ b/tasks/decrypt_credentials.yml
+@@ -1,6 +1,27 @@
+ ---
+-# Runs from A's bastion over SSH to A's containerized all-in-one host, as the
+-# rootless Podman user that owns the AAP containers.
++# Recovers credential secrets inside A's controller task container with awx-manage shell, and
++# saves credentials.json encrypted with ansible-vault. The secrets are never written in plaintext.
++#   containerized: from the bastion over SSH to A's all-in-one host, as the rootless Podman user
++#                  that owns the AAP containers (podman exec).
++#   openshift:     from the bastion with oc exec into A's controller task pod. Needs an oc login
++#                  (or KUBECONFIG) that can exec in source_oc_namespace.
++- name: Require a supported source platform
++  ansible.builtin.assert:
++    that:
++      - source_platform in ['containerized', 'openshift']
++    fail_msg: "source_platform must be 'containerized' or 'openshift', not '{{ source_platform }}'."
++    quiet: true
++
++- name: Require the vault password file used to encrypt credentials.json
++  ansible.builtin.assert:
++    that:
++      - migration_vault_password_file | default('') | length > 0
++      - migration_vault_password_file is file
++    fail_msg: >-
++      Phase two encrypts credentials.json with ansible-vault. Set migration_vault_password_file
++      (or ANSIBLE_VAULT_PASSWORD_FILE) to the vault password file used for this migration.
++    quiet: true
++
+ - name: Require the SSH target for A's all-in-one host
+   ansible.builtin.assert:
+     that:
+@@ -10,42 +31,69 @@
+     fail_msg: >-
+       Phase two needs source_ssh_host (A's all-in-one host) and source_ssh_user
+       (the account that installed AAP) set in export.yml.
++  when: source_platform == 'containerized'
+ 
+-- name: Run on A's all-in-one host over SSH
+-  delegate_to: "{{ source_ssh_host }}"
++- name: Require the OpenShift location of A's controller
++  ansible.builtin.assert:
++    that:
++      - source_oc_namespace | default('') | length > 0
++      - source_oc_deployment | default('') | length > 0
++      - source_oc_container | default('') | length > 0
++    fail_msg: >-
++      Phase two on OpenShift needs source_oc_namespace, source_oc_deployment and
++      source_oc_container set in export.yml.
++  when: source_platform == 'openshift'
++
++# The same tasks run for both platforms. Only the command prefix and the host they run on
++# differ, so the registered results are never overwritten by a skipped task.
++- name: Run in A's controller task container
++  delegate_to: "{{ source_ssh_host if on_containerized else 'localhost' }}"
+   vars:
+-    ansible_connection: ssh
++    on_containerized: "{{ source_platform == 'containerized' }}"
++    ansible_connection: "{{ 'ssh' if on_containerized else 'local' }}"
+     ansible_user: "{{ source_ssh_user }}"
+-    ansible_python_interpreter: auto_silent
++    ansible_python_interpreter: "{{ 'auto_silent' if on_containerized else ansible_playbook_python }}"
++    exec_prefix: >-
++      {{ ['podman', 'exec', '-i', source_podman_container]
++         if on_containerized else
++         ['oc', 'exec', '-i', '-n', source_oc_namespace,
++          'deploy/' ~ source_oc_deployment, '-c', source_oc_container, '--'] }}
++    container_label: >-
++      {{ source_podman_container ~ ' for ' ~ source_ssh_user ~ '@' ~ source_ssh_host
++         if on_containerized else
++         'deploy/' ~ source_oc_deployment ~ ' (container ' ~ source_oc_container ~ ') in namespace ' ~ source_oc_namespace }}
+   block:
+-    - name: Check that the controller task container is running on A
++    # Podman: the container must exist for this user. OpenShift: a no-op exec also proves
++    # the login, the namespace and the exec permission.
++    - name: Check that the controller task container is reachable on A
+       ansible.builtin.command:
+-        argv: [podman, container, exists, "{{ source_podman_container }}"]
++        argv: >-
++          {{ ['podman', 'container', 'exists', source_podman_container]
++             if on_containerized else exec_prefix + ['true'] }}
+       changed_when: false
+       register: container_check
+       failed_when: false
+ 
+-    - name: Stop if the container is not visible to the SSH user
++    - name: Stop if the container is not reachable
+       ansible.builtin.fail:
+         msg: >-
+-          Container {{ source_podman_container }} was not found for {{ source_ssh_user }}@{{ source_ssh_host }}.
+-          Use the account that installed AAP (rootless Podman), or set
+-          source_podman_container to the name shown by "podman ps" for that account.
++          Could not reach {{ container_label }}{{ (': ' ~ (container_check.stderr_lines[-3:] | join(' '))) if container_check.stderr_lines | default([]) else '' }}.
++          {{ 'Use the account that installed AAP (rootless Podman), or set source_podman_container
++          to the name shown by "podman ps" for that account.' if on_containerized else
++          'Check "oc whoami", and that oc get deploy -n ' ~ source_oc_namespace ~ ' lists ' ~ source_oc_deployment ~ '.' }}
+       when: container_check.rc | default(1) != 0
+ 
+-    - name: Read credentials.json and recover its secrets on A's controller
++    - name: Read credentials.json and notification_templates.json and recover their secrets on A's controller
+       ansible.builtin.command:
+-        argv:
+-          - podman
+-          - exec
+-          - -i
+-          - "{{ source_podman_container }}"
+-          - awx-manage
+-          - shell
+-          - -c
+-          - "{{ decrypt_code }}"
+-        stdin: "{{ lookup('ansible.builtin.file', export_dir ~ '/credentials.json') }}"
++        argv: "{{ exec_prefix + ['awx-manage', 'shell', '-c', decrypt_code] }}"
++        # Base64, because Ansible turns a JSON string into a dict and the command would
++        # then receive its Python repr (single quotes), which is not valid JSON.
++        stdin: "{{ to_recover | to_json | b64encode }}"
+       vars:
++        to_recover:
++          credentials: "{{ (lookup('ansible.builtin.file', export_dir ~ '/credentials.json') | from_json).credentials }}"
++          notification_templates: >-
++            {{ (lookup('ansible.builtin.file', export_dir ~ '/notification_templates.json') | from_json).notification_templates }}
+         decrypt_code: >-
+           exec({{ lookup('ansible.builtin.file', playbook_dir ~ '/scripts/decrypt_credentials.py') | to_json }},
+           {'__name__': '__main__'})
+@@ -64,14 +112,32 @@
+     recovered_export.rc | default(1) != 0 or
+     recovered_export.stdout_lines | default([]) | select('match', '^CONTROLLER_EXPORT_JSON=') | list | length != 1
+ 
+-- name: Save credentials.json with recovered credential secrets
+-  ansible.builtin.copy:
+-    content: >-
++# ansible-vault reads the recovered JSON from stdin (in memory) and writes only ciphertext.
++# The import reads these files with the file lookup, which decrypts vault files with the
++# playbook's vault password.
++- name: Save credentials.json and notification_templates.json encrypted with ansible-vault
++  ansible.builtin.command:
++    argv:
++      - ansible-vault
++      - encrypt
++      - --vault-password-file
++      - "{{ migration_vault_password_file }}"
++      - --output
++      - "{{ export_dir }}/{{ item }}.json"
++      - "-"
++    stdin: "{{ {item: recovered[item]} | to_nice_json }}"
++  vars:
++    recovered: >-
+       {{ recovered_export.stdout_lines
+          | select('match', '^CONTROLLER_EXPORT_JSON=')
+          | map('regex_replace', '^CONTROLLER_EXPORT_JSON=', '')
+-         | first | from_json | to_nice_json }}
+-    dest: "{{ export_dir }}/credentials.json"
+-    mode: '0600'
+-  diff: false
++         | first | from_json }}
++  loop: [credentials, notification_templates]
++  changed_when: true
+   no_log: true
++
++- name: Keep the encrypted files readable only by this user
++  ansible.builtin.file:
++    path: "{{ export_dir }}/{{ item }}.json"
++    mode: '0600'
++  loop: [credentials, notification_templates]
+--- a/tasks/import_resource.yml
++++ b/tasks/import_resource.yml
+@@ -1,24 +1,185 @@
+ ---
+-- name: "{{ 'Restore' if restore_relationships else 'Create' }} {{ resource }}"
++- name: "Read {{ resource }}.json"
++  ansible.builtin.set_fact:
++    resource_assets: "{{ lookup('ansible.builtin.file', import_dir ~ '/' ~ resource ~ '.json') | from_json }}"
++  no_log: "{{ hide_output }}"
++
++- name: "Compute stable keys for {{ resource }}"
++  ansible.builtin.include_tasks: object_keys.yml
++  vars:
++    keys_resource: "{{ resource }}"
++    keys_objects: "{{ resource_assets[resource] | default([]) }}"
++
++# The planning pass (import_phase: plan, all types in order) decides which objects to import, and
++# passes 1 and 2 reuse that decision, whatever import_order a run uses. Never overwrite what
++# existed on B before the migration (destination_preexisting.yml), and skip objects B cannot hold:
++# organizations missing on B, personal credentials (users are not migrated), B's own system-job
++# schedules, schedules of protected objects, and objects whose project, inventory, execution
++# environment, credential or workflow node target is not on B.
++- name: "Select the {{ resource }} to import"
++  ansible.builtin.set_fact:
++    import_selection: >-
++      {%- set ns = namespace(kept=[], kept_keys=[], skipped=[]) -%}
++      {%- set protected = destination_state.objects[resource] | default([]) -%}
++      {%- set orgs = destination_state.organizations -%}
++      {%- set decided = (import_kept_keys | default({}))[resource] | default(none) -%}
++      {%- for o in resource_assets[resource] | default([]) -%}
++        {%- set k = object_keys[loop.index0] -%}
++        {%- set reason = namespace(text='') -%}
++        {%- if decided is not none -%}
++          {%- if k.key not in decided -%}{%- set reason.text = 'skipped in pass 1' -%}{%- endif -%}
++        {%- elif k.key in protected -%}
++          {%- set reason.text = 'existed on B before the migration, not overwritten' -%}
++        {%- elif k.system -%}
++          {%- set reason.text = 'system job schedule, B keeps its own' -%}
++        {%- elif resource == 'credentials' and k.organization == '' -%}
++          {%- set reason.text = 'no organization (personal credential), users are not migrated' -%}
++        {%- elif k.organization and k.organization not in orgs -%}
++          {%- set reason.text = 'organization ' ~ k.organization ~ ' does not exist on B' -%}
++        {%- else -%}
++          {%- if k.parent -%}
++            {%- set parent_type, parent_key = k.parent.split('|', 1) -%}
++            {%- if parent_key in destination_state.objects[parent_type] | default([]) -%}
++              {%- set reason.text = 'belongs to ' ~ parent_key ~ ', which existed on B before the migration' -%}
++            {%- endif -%}
++          {%- endif -%}
++          {%- for dep in k.deps if not reason.text -%}
++            {%- set dep_type, dep_key = dep.split('|', 1) -%}
++            {%- if dep_key == '<none>' -%}
++              {%- set reason.text = 'has no ' ~ dep_type[:-1] ~ ' on A' -%}
++            {%- elif dep_key not in import_available[dep_type] | default([]) -%}
++              {%- set reason.text = 'needs ' ~ dep_type ~ ' ' ~ dep_key ~ ', which is not on B' -%}
++            {%- endif -%}
++          {%- endfor -%}
++        {%- endif -%}
++        {%- if reason.text -%}
++          {%- set ns.skipped = ns.skipped + [{'key': k.key, 'reason': reason.text}] -%}
++        {%- else -%}
++          {%- set ns.kept = ns.kept + [o] -%}
++          {%- set ns.kept_keys = ns.kept_keys + [k.key] -%}
++        {%- endif -%}
++      {%- endfor -%}
++      {{ {'kept': ns.kept, 'kept_keys': ns.kept_keys, 'skipped': ns.skipped} }}
++  no_log: "{{ hide_output }}"
++
++- name: "Record the {{ resource }} selected and left out"
++  ansible.builtin.set_fact:
++    import_kept_keys: "{{ import_kept_keys | default({}) | combine({resource: import_selection.kept_keys}) }}"
++    import_available: >-
++      {{ import_available | combine({resource: (import_available[resource] | default([]) + import_selection.kept_keys) | unique}) }}
++    import_skipped: "{{ import_skipped | default({}) | combine({resource: import_selection.skipped}) }}"
++  when: import_phase == 'plan'
++
++# Pass 2 only: references inside related lists (a job template's credentials and notification
++# templates) to objects that are not on B would make the import fail. Remove them and report them.
++- name: "Remove references to objects that are not on B from the {{ resource }}"
++  ansible.builtin.set_fact:
++    import_related_fix: >-
++      {%- macro nk(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.name }}{%- endmacro -%}
++      {%- macro credkey(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.credential_type.name }}/{{ r.name }}{%- endmacro -%}
++      {%- set ns = namespace(objects=[], dropped=[]) -%}
++      {%- for o in import_selection.kept -%}
++        {%- set rel = namespace(value=(o.related | default({}))) -%}
++        {%- for field, items in (o.related | default({})).items() if items is sequence and items is not string -%}
++          {%- if field in ['credentials', 'galaxy_credentials'] or field.startswith('notification_templates_') -%}
++            {%- set typ = 'credentials' if 'credentials' in field else 'notification_templates' -%}
++            {%- set keep = namespace(items=[]) -%}
++            {%- for i in items -%}
++              {%- set key = credkey(i) if typ == 'credentials' else nk(i) -%}
++              {%- if key in import_available[typ] | default([]) -%}
++                {%- set keep.items = keep.items + [i] -%}
++              {%- else -%}
++                {%- set ns.dropped = ns.dropped + [{'object': o.name, 'field': field, 'reference': key}] -%}
++              {%- endif -%}
++            {%- endfor -%}
++            {%- set rel.value = rel.value | combine({field: keep.items}) -%}
++          {%- endif -%}
++        {%- endfor -%}
++        {#- The export writes survey password defaults as "$encrypted$", which the API refuses for a
++            new survey. Keep the question, clear its default, and report it. -#}
++        {%- set survey = (o.related | default({})).survey_spec | default(none) -%}
++        {%- if survey and survey.spec | default([]) | selectattr('default', 'defined') | selectattr('default', 'equalto', '$encrypted$') | list | length > 0 -%}
++          {%- set qs = namespace(items=[]) -%}
++          {%- for q in survey.spec -%}
++            {%- if q.default | default('') == '$encrypted$' -%}
++              {%- set ns.dropped = ns.dropped + [{'object': o.name, 'field': 'survey_spec password default', 'reference': q.variable}] -%}
++              {%- set q = q | combine({'default': ''}) -%}
++            {%- endif -%}
++            {%- set qs.items = qs.items + [q] -%}
++          {%- endfor -%}
++          {%- set rel.value = rel.value | combine({'survey_spec': survey | combine({'spec': qs.items})}) -%}
++        {%- endif -%}
++        {%- set ns.objects = ns.objects + [o | combine({'related': rel.value}) if o.related is defined else o] -%}
++      {%- endfor -%}
++      {{ {'objects': ns.objects, 'dropped': ns.dropped} }}
++  when: import_phase == 'restore'
++  no_log: "{{ hide_output }}"
++
++- name: "Record the references removed from the {{ resource }}"
++  ansible.builtin.set_fact:
++    import_dropped_references: >-
++      {{ import_dropped_references | default({}) | combine({resource: import_related_fix.dropped}) }}
++  when: import_phase == 'restore'
++
++- name: "{{ 'Restore' if (import_phase == 'restore') else 'Create' }} {{ resource }}"
+   ansible.controller.import:
+     assets: "{{ {resource: resource_objects} }}"
+   vars:
+-    resource_assets: "{{ lookup('ansible.builtin.file', import_dir ~ '/' ~ resource ~ '.json') | from_json }}"
+     # Related objects can reference later resource types. An organization's
+     # default environment also depends on an execution environment created later.
+     deferred_fields: "{{ ['related', 'default_environment'] if resource == 'organizations' else ['related'] }}"
+     selected_objects: >-
+-      {{ resource_assets[resource] if restore_relationships else
+-         resource_assets[resource]
++      {{ import_related_fix.objects if (import_phase == 'restore') else
++         import_selection.kept
+          | map('dict2items')
+          | map('rejectattr', 'key', 'in', deferred_fields)
+          | map('list')
+          | map('items2dict') | list }}
++    # The export gives schedules of inventory sources and projects the inventory as a prompt,
++    # which the API refuses for those types ("Field is not allowed on launch"). They cannot use
++    # prompts, so the value is dropped (null) for those schedules.
++    no_prompt_types: [inventory_source, project]
++    # The export also fills a job template schedule's inventory from the template's own inventory
++    # (the schedule's related link) when the schedule has no inventory prompt. Such a value
++    # equals the template's inventory and changes nothing, so it is dropped as well; a genuine
++    # prompt with a different inventory is kept.
++    template_inventory: >-
++      {%- set ns = namespace(map={}) -%}
++      {%- if resource in ['schedules', 'job_templates'] -%}
++        {%- for jt in (lookup('ansible.builtin.file', import_dir ~ '/job_templates.json') | from_json).job_templates -%}
++          {%- set ns.map = ns.map | combine({jt.name: (jt.inventory | default(none) or {}).name | default('')}) -%}
++        {%- endfor -%}
++      {%- endif -%}
++      {{ ns.map }}
++    schedules_fixed_json: >-
++      {%- set ns = namespace(items=[]) -%}
++      {%- for obj in selected_objects -%}
++        {%- set ujt = obj.unified_job_template | default({}) or {} -%}
++        {%- if resource == 'schedules' and ujt.type | default('') in no_prompt_types -%}
++          {%- set obj = obj | combine({'inventory': none}) -%}
++        {%- elif resource == 'schedules' and ujt.type | default('') == 'job_template'
++                 and (obj.inventory | default(none) or {}).name | default('') == template_inventory.get(ujt.name, '<none>') -%}
++          {%- set obj = obj | combine({'inventory': none}) -%}
++        {%- elif resource in ['inventory_sources', 'projects'] and (obj.related | default({})).schedules | default([]) | length > 0 -%}
++          {%- set obj = obj | combine({'related': {'schedules': obj.related.schedules | map('combine', {'inventory': none}) | list}}, recursive=true) -%}
++        {%- elif resource == 'job_templates' and (obj.related | default({})).schedules | default([]) | length > 0 -%}
++          {%- set fixed = namespace(items=[]) -%}
++          {%- for sc in obj.related.schedules -%}
++            {%- if (sc.inventory | default(none) or {}).name | default('') == (obj.inventory | default(none) or {}).name | default('<none>') -%}
++              {%- set sc = sc | combine({'inventory': none}) -%}
++            {%- endif -%}
++            {%- set fixed.items = fixed.items + [sc] -%}
++          {%- endfor -%}
++          {%- set obj = obj | combine({'related': {'schedules': fixed.items}}, recursive=true) -%}
++        {%- endif -%}
++        {%- set ns.items = ns.items + [obj] -%}
++      {%- endfor -%}
++      {{ ns.items | to_json }}
+     # Sets enabled=false on top-level schedules and on schedules nested under
+     # related.schedules (projects, inventory sources, job and workflow templates).
+     schedules_disabled_json: >-
+       {%- set ns = namespace(items=[]) -%}
+-      {%- for obj in selected_objects -%}
++      {%- for obj in schedules_fixed_json | from_json -%}
+         {%- if resource == 'schedules' -%}
+           {%- set obj = obj | combine({'enabled': false}) -%}
+         {%- elif (obj.related | default({})).schedules | default([]) | length > 0 -%}
+@@ -27,6 +188,6 @@
+         {%- set ns.items = ns.items + [obj] -%}
+       {%- endfor -%}
+       {{ ns.items | to_json }}
+-    resource_objects: "{{ selected_objects if import_schedules_enabled | bool else (schedules_disabled_json | from_json) }}"
+-  when: resource_assets[resource] | length > 0
++    resource_objects: "{{ (schedules_fixed_json | from_json) if import_schedules_enabled | bool else (schedules_disabled_json | from_json) }}"
++  when: import_phase != 'plan' and import_selection.kept | length > 0
+   no_log: "{{ hide_output }}"

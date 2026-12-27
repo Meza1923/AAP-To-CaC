@@ -1,0 +1,65 @@
+---
+# Restores the input inventories of the constructed inventories this import selected, from extras.json
+# (written by export.yml). An input inventory that is not on B is left out and reported.
+# Exports made before v1.2.0 have no extras.json: nothing is done.
+- name: Look for extras.json
+  ansible.builtin.stat:
+    path: "{{ import_dir }}/extras.json"
+  register: extras_stat
+
+- name: Restore the input inventories of constructed inventories
+  when: extras_stat.stat.exists
+  block:
+    - name: Read extras.json
+      ansible.builtin.set_fact:
+        import_extras: "{{ lookup('ansible.builtin.file', import_dir ~ '/extras.json') | from_json }}"
+
+    - name: Choose the constructed inventories to restore
+      ansible.builtin.set_fact:
+        constructed_plan: >-
+          {%- set ns = namespace(items=[], dropped=[]) -%}
+          {%- for c in import_extras.constructed_inventories | default([]) -%}
+            {%- if (c.organization ~ '/' ~ c.name) in (import_kept_keys | default({})).inventory | default([]) -%}
+              {%- set inputs = namespace(items=[]) -%}
+              {%- for name, org in c.input_inventories -%}
+                {%- if (org ~ '/' ~ name) in import_available.inventory | default([]) -%}
+                  {#- Named URL: name++organization, so a same-name inventory of another organization is never used. -#}
+                  {%- set inputs.items = inputs.items + [name ~ '++' ~ org] -%}
+                {%- else -%}
+                  {%- set ns.dropped = ns.dropped + [{'object': c.name, 'field': 'input_inventories', 'reference': org ~ '/' ~ name}] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set ns.items = ns.items + [{'name': c.name, 'organization': c.organization, 'inputs': inputs.items}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'items': ns.items, 'dropped': ns.dropped} }}
+
+    - name: Set the input inventories of each constructed inventory on B
+      ansible.controller.inventory:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization }}"
+        kind: constructed
+        input_inventories: "{{ item.inputs }}"
+        controller_host: "{{ destination_host }}"
+        controller_oauthtoken: "{{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ constructed_plan['items'] }}"
+      loop_control:
+        label: "{{ item.organization }}/{{ item.name }}"
+      register: constructed_result
+      ignore_errors: true
+
+    - name: Record the constructed inventories that could not be restored
+      ansible.builtin.set_fact:
+        import_failures: >-
+          {{ import_failures | default([]) + [{'pass': 'restore', 'type': 'constructed inventory inputs',
+             'errors': constructed_result.results | select('failed') | map(attribute='item.name')
+                       | zip(constructed_result.results | select('failed') | map(attribute='msg', default=''))
+                       | map('join', ': ') | list}] }}
+      when: constructed_result.results | default([]) | select('failed') | list | length > 0
+
+    - name: Record the input inventories that are not on B
+      ansible.builtin.set_fact:
+        import_dropped_references: >-
+          {{ import_dropped_references | default({}) | combine({'constructed_inventories': constructed_plan.dropped}) }}
+      when: constructed_plan.dropped | length > 0

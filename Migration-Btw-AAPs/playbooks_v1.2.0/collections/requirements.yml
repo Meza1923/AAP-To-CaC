@@ -1,0 +1,11 @@
+---
+# Install on each bastion: ansible-galaxy collection install -r collections/requirements.yml
+# From Automation Hub (configure its token in ansible.cfg), or offline from the tarballs in
+# offline-package/bundle (see offline-package/INSTALL.md). Pin to the versions that ship with
+# your AAP release. The ee-supported-rhel9 2.7 image already contains both.
+collections:
+  - name: ansible.controller
+    version: '>=4.8.0,<4.9.0'
+  # teams.yml and the organization/team steps (AAP 2.5+ gateway). Needs ansible-core 2.16+.
+  - name: ansible.platform
+    version: '>=2.7.0,<2.8.0'

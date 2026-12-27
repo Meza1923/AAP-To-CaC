@@ -1,0 +1,18 @@
+# Export output: may contain secrets (credentials.json and notification_templates.json are vault-encrypted)
+artifacts/
+# Live secrets never belong here
+vars/source_vault.yml
+vars/destination_vault.yml
+vault-pass
+*.pem
+# Large offline bundle files (keep them next to the directory, not in Git)
+offline-package/bundle/*.tar.gz
+offline-package/bundle/*.rpm
+# Environment-specific results of one migration
+evidence/
+__pycache__/
+*.pyc
+.DS_Store
+# Secrets and outputs, when kept inside this directory (see RUNBOOK.md, section 2)
+secure/
+work/

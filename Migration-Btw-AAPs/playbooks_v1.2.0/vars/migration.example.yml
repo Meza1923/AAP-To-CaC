@@ -1,0 +1,47 @@
+---
+# Example settings for one migration. Copy it to /secure/migration.yml on the bastion, fill it in,
+# and pass it to every playbook with -e @/secrets/migration.yml. No secrets go here: tokens live in
+# the two vault files, the vault password in a file only you can read.
+# Paths are the ones inside the execution environment: the bastion's /secure is /secrets there,
+# and its /work is /work (scripts/ee-run.sh and NAVIGATOR.md mount them that way).
+
+# A (source): gateway origin, without an /api path.
+source_host: https://<source-gateway-host>
+source_validate_certs: true          # keep true; make the CA trusted (see RUNBOOK.md, "TLS")
+source_vault_file: /secrets/source_vault.yml            # ansible-vault file: vault_source_token: "..."
+
+# B (destination)
+destination_host: https://<destination-gateway-host>
+destination_validate_certs: true
+destination_vault_file: /secrets/destination_vault.yml  # ansible-vault file: vault_destination_token: "..."
+
+# Directory of one export. Export writes it, import and teams read it. Use a new directory for
+# each fresh export of A.
+export_dir: /work/export-<date>
+import_dir: /work/export-<date>
+# The record of what B had before the migration. The first import.yml run writes it; every later
+# run (also with a newer export directory), teams.yml and cleanup.yml read it. Keep one fixed path
+# per destination and never delete it once anything has been imported.
+import_protect_file: /work/destination-preexisting.json
+
+# Credential and notification secrets (phase two). The decrypted values only ever exist in
+# memory and in ansible-vault ciphertext.
+phase_two_enabled: true
+migration_vault_password_file: /secrets/vault-pass    # same file as --vault-password-file
+# How phase two reaches A's controller:
+#   containerized: SSH to A's all-in-one host as the AAP install user, then podman exec
+#   openshift:     oc exec from the bastion (needs an oc login / KUBECONFIG)
+source_platform: containerized
+source_ssh_host: <source-aio-host>
+source_ssh_user: <aap-install-user>
+source_podman_container: automation-controller-task
+ansible_ssh_private_key_file: /secrets/id_migration   # containerized A: the key for source_ssh_user (RUNBOOK §1)
+# openshift only:
+# source_oc_namespace: aap
+# source_oc_deployment: aap-controller-task
+# source_oc_container: aap-controller-task
+
+# Imported schedules stay disabled until cutover (default). true keeps A's enabled state.
+import_schedules_enabled: false
+# teams.yml: false skips role assignments on objects B had before the migration (reported).
+teams_assign_on_preexisting: false

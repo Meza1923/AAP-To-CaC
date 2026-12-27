@@ -1,0 +1,33 @@
+---
+# Refuses an incomplete or failed export before anything is imported.
+- name: Read manifest.json written at the end of a successful export
+  ansible.builtin.set_fact:
+    import_manifest: "{{ lookup('ansible.builtin.file', import_dir ~ '/manifest.json') | from_json }}"
+
+- name: Require every resource file to be listed in the manifest
+  ansible.builtin.assert:
+    that:
+      - (import_order | map('regex_replace', '$', '.json') | difference(import_manifest.files)) | length == 0
+    fail_msg: "manifest.json does not list every resource file. Re-run the export into a fresh directory."
+    quiet: true
+
+- name: Check the transferred files exist
+  ansible.builtin.stat:
+    path: "{{ import_dir }}/{{ item }}.json"
+  loop: "{{ import_order }}"
+  register: transferred_files
+
+- name: Require every resource file to be present
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "{{ item.item }}.json is missing from {{ import_dir }}. Transfer the directory again."
+    quiet: true
+  loop: "{{ transferred_files.results }}"
+  loop_control:
+    label: "{{ item.item }}.json"
+
+- name: Show what is being imported
+  ansible.builtin.debug:
+    msg: >-
+      Importing the export of {{ import_manifest.source_host }} taken at
+      {{ import_manifest.created_utc }} (secrets decrypted: {{ import_manifest.secrets_decrypted }}).

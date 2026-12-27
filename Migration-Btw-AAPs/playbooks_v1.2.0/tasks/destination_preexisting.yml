@@ -1,0 +1,156 @@
+---
+# Records what already exists on B before the first migration write, so the import never
+# overwrites it. The record is made once (read-only ansible.controller.export of B) and reused
+# by every later run, so re-runs still re-import the objects the migration created.
+# import_skip_destination_export (fast-import.yml, fast-first-import.yml): B is never exported. An
+# existing record is still used; without one, an empty record is written, so nothing on B is
+# protected (objects with the same name as on A are overwritten). Only B's organizations are read.
+- name: Look for the record of B's pre-existing objects
+  ansible.builtin.stat:
+    path: "{{ import_protect_file }}"
+  register: protect_file_stat
+
+- name: Export B's current objects (read-only) to record what existed before the migration
+  when: not protect_file_stat.stat.exists and not import_skip_destination_export | default(false) | bool
+  block:
+    - name: "Export from B: {{ item }}"
+      ansible.controller.export:
+        organizations: "{{ ['all'] if item == 'organizations' else omit }}"
+        teams: "{{ ['all'] if item == 'teams' else omit }}"
+        credential_types: "{{ ['all'] if item == 'credential_types' else omit }}"
+        credentials: "{{ ['all'] if item == 'credentials' else omit }}"
+        execution_environments: "{{ ['all'] if item == 'execution_environments' else omit }}"
+        notification_templates: "{{ ['all'] if item == 'notification_templates' else omit }}"
+        projects: "{{ ['all'] if item == 'projects' else omit }}"
+        inventory: "{{ ['all'] if item == 'inventory' else omit }}"
+        inventory_sources: "{{ ['all'] if item == 'inventory_sources' else omit }}"
+        job_templates: "{{ ['all'] if item == 'job_templates' else omit }}"
+        workflow_job_templates: "{{ ['all'] if item == 'workflow_job_templates' else omit }}"
+        schedules: "{{ ['all'] if item == 'schedules' else omit }}"
+      loop: "{{ import_protect_types }}"
+      register: destination_export
+      no_log: "{{ hide_output }}"
+
+    - name: Compute and collect the keys of B's pre-existing objects, type by type
+      ansible.builtin.include_tasks: object_keys_collect.yml
+      loop: "{{ destination_export.results }}"
+      loop_control:
+        loop_var: export_result
+        label: "{{ export_result.item }}"
+
+    - name: Save the record of B's pre-existing objects
+      ansible.builtin.copy:
+        content: "{{ record | to_nice_json }}\n"
+        dest: "{{ import_protect_file }}"
+        mode: '0600'
+      vars:
+        record:
+          destination_host: "{{ destination_host }}"
+          created_utc: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+          organizations: "{{ destination_keys.organizations | default([]) | map('regex_replace', '^/', '') | list }}"
+          objects: "{{ destination_keys }}"
+
+- name: Write an empty record without exporting B (nothing on B is protected)
+  when: not protect_file_stat.stat.exists and import_skip_destination_export | default(false) | bool
+  ansible.builtin.copy:
+    content: "{{ record | to_nice_json }}\n"
+    dest: "{{ import_protect_file }}"
+    mode: '0600'
+  vars:
+    record:
+      destination_host: "{{ destination_host }}"
+      created_utc: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      protection: disabled, written without exporting B (import_skip_destination_export)
+      organizations: []
+      objects: {}
+
+- name: Load the record of B's pre-existing objects
+  ansible.builtin.set_fact:
+    destination_state: "{{ lookup('ansible.builtin.file', import_protect_file) | from_json }}"
+
+- name: Stop if the record belongs to another destination
+  ansible.builtin.assert:
+    that:
+      - destination_state.destination_host == destination_host
+    fail_msg: >-
+      {{ import_protect_file }} records {{ destination_state.destination_host }}, not {{ destination_host }}.
+      Use a separate import directory per destination.
+    quiet: true
+
+# Organizations created on B after the record was made (for example to import objects that were
+# skipped with "organization X does not exist on B"). Read B's organizations on every run; for a new
+# one, record what B already holds in it as pre-existing before anything is written there.
+- name: Read B's current organizations (read-only)
+  ansible.controller.export:
+    organizations: ['all']
+  register: destination_orgs_now
+  no_log: "{{ hide_output }}"
+
+- name: Find organizations that are new on B since the record was made
+  ansible.builtin.set_fact:
+    destination_new_orgs: >-
+      {{ destination_orgs_now.assets.organizations | default([]) | map(attribute='name')
+         | difference(destination_state.organizations) }}
+
+- name: Record B's existing objects in its new organizations
+  when: destination_new_orgs | length > 0
+  block:
+    - name: "Export from B (read-only): {{ item }}"
+      when: not import_skip_destination_export | default(false) | bool
+      ansible.controller.export:
+        credentials: "{{ ['all'] if item == 'credentials' else omit }}"
+        notification_templates: "{{ ['all'] if item == 'notification_templates' else omit }}"
+        projects: "{{ ['all'] if item == 'projects' else omit }}"
+        inventory: "{{ ['all'] if item == 'inventory' else omit }}"
+        inventory_sources: "{{ ['all'] if item == 'inventory_sources' else omit }}"
+        job_templates: "{{ ['all'] if item == 'job_templates' else omit }}"
+        workflow_job_templates: "{{ ['all'] if item == 'workflow_job_templates' else omit }}"
+        schedules: "{{ ['all'] if item == 'schedules' else omit }}"
+      loop: "{{ import_protect_types | difference(['organizations', 'teams', 'credential_types', 'execution_environments']) }}"
+      register: destination_export
+      no_log: "{{ hide_output }}"
+
+    - name: Compute the keys of B's objects in its new organizations
+      when: not import_skip_destination_export | default(false) | bool
+      ansible.builtin.include_tasks: object_keys_collect.yml
+      loop: "{{ destination_export.results }}"
+      loop_control:
+        loop_var: export_result
+        label: "{{ export_result.item }}"
+      vars:
+        collect_orgs: "{{ destination_new_orgs }}"
+
+    - name: Add the new organizations and their existing objects to the record
+      ansible.builtin.set_fact:
+        destination_state: >-
+          {{ destination_state | combine({
+               'organizations': destination_state.organizations + destination_new_orgs,
+               'objects': destination_state.objects | combine(new_org_keys | default({}), list_merge='append'),
+               'organizations_added': (destination_state.organizations_added | default([])) +
+                 [{'utc': now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ'), 'organizations': destination_new_orgs}]}) }}
+
+    - name: Save the updated record
+      ansible.builtin.copy:
+        content: "{{ destination_state | to_nice_json }}\n"
+        dest: "{{ import_protect_file }}"
+        mode: '0600'
+
+    - name: Show the organizations added to the record
+      ansible.builtin.debug:
+        msg: >-
+          New organizations on B: {{ destination_new_orgs }}. Objects B already had in them, now protected:
+          {{ new_org_keys | default({}) | dict2items | map(attribute='value') | map('length') | sum }}
+          {{- ' (B not exported: import_skip_destination_export)' if import_skip_destination_export | default(false) | bool else '' }}.
+
+- name: Show what is protected on B
+  ansible.builtin.debug:
+    msg: >-
+      B's objects recorded at {{ destination_state.created_utc }} are never overwritten:
+      {{ destination_state.objects | dict2items | map(attribute='value') | map('length') | sum }} objects.
+      Organizations on B: {{ destination_state.organizations }}.
+
+# Objects that other objects may refer to on B: what existed before the migration, plus what
+# this import selects (added type by type in import_resource.yml).
+- name: Start the list of objects available on B
+  ansible.builtin.set_fact:
+    import_available: "{{ destination_state.objects }}"

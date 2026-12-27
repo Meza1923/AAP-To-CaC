@@ -1,0 +1,92 @@
+---
+# Computes a stable key for each exported object, the same way for source and destination
+# exports, so objects can be matched by name within their organization (or parent).
+# Input:  keys_resource (resource type), keys_objects (list of exported objects)
+# Output: object_keys, a list in the same order as keys_objects. Each item has:
+#   key            stable identifier, for example "Default/Demo Project"
+#   organization   organization name, or '' for objects without one
+#   parent         "<resource>|<key>" of the object a schedule or inventory source belongs to
+#   system         true for system-job schedules (cleanup jobs), which are never migrated
+#   deps           "<resource>|<key>" of the objects it needs on B (project, inventory,
+#                  execution environment, credential). A missing project is "projects|<none>".
+- name: "Compute stable keys for {{ keys_resource }}"
+  ansible.builtin.set_fact:
+    object_keys: >-
+      {%- macro nk(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.name }}{%- endmacro -%}
+      {%- macro credkey(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.credential_type.name }}/{{ r.name }}{%- endmacro -%}
+      {%- set ns = namespace(items=[]) -%}
+      {%- set parent_types = {'job_template': 'job_templates', 'workflow_job_template': 'workflow_job_templates',
+                              'project': 'projects', 'inventory_source': 'inventory_sources',
+                              'system_job_template': 'system_job_templates'} -%}
+      {%- for o in keys_objects -%}
+        {%- set org = ((o.organization | default(none)) or {}).name | default('') -%}
+        {%- set parent = '' -%}
+        {%- set system = false -%}
+        {%- if keys_resource == 'credentials' -%}
+          {%- set key = org ~ '/' ~ o.credential_type.name ~ '/' ~ o.name -%}
+        {%- elif keys_resource == 'credential_types' -%}
+          {%- set key = o.kind ~ '/' ~ o.name -%}
+        {%- elif keys_resource == 'inventory_sources' -%}
+          {%- set inv = o.inventory | default({}) or {} -%}
+          {%- set org = ((inv.organization | default(none)) or {}).name | default('') -%}
+          {%- set key = org ~ '/' ~ inv.name | default('') ~ '/' ~ o.name -%}
+          {%- set parent = 'inventory|' ~ org ~ '/' ~ inv.name | default('') -%}
+        {%- elif keys_resource == 'schedules' -%}
+          {%- set ujt = o.unified_job_template | default({}) or {} -%}
+          {%- set system = ujt.type | default('') == 'system_job_template' -%}
+          {%- if ujt.type | default('') == 'inventory_source' -%}
+            {%- set inv = ujt.inventory | default({}) or {} -%}
+            {%- set org = ((inv.organization | default(none)) or {}).name | default('') -%}
+            {%- set parent_key = org ~ '/' ~ inv.name | default('') ~ '/' ~ ujt.name | default('') -%}
+          {%- else -%}
+            {%- set org = ((ujt.organization | default(none)) or {}).name | default('') -%}
+            {%- set parent_key = org ~ '/' ~ ujt.name | default('') -%}
+          {%- endif -%}
+          {%- set parent = parent_types.get(ujt.type | default(''), ujt.type | default('')) ~ '|' ~ parent_key -%}
+          {%- set key = ujt.type | default('') ~ ':' ~ parent_key ~ '/' ~ o.name -%}
+        {%- elif keys_resource == 'execution_environments' -%}
+          {#- Other objects refer to execution environments by name only. -#}
+          {%- set key = '/' ~ o.name -%}
+        {%- elif keys_resource == 'job_templates' -%}
+          {#- The export leaves a job template's organization empty; it comes from its project. -#}
+          {%- set org = org or ((o.project | default(none) or {}).organization | default(none) or {}).name | default('') -%}
+          {%- set key = org ~ '/' ~ o.name -%}
+        {%- else -%}
+          {%- set key = org ~ '/' ~ o.name -%}
+        {%- endif -%}
+        {%- set deps = namespace(items=[]) -%}
+        {%- if keys_resource == 'job_templates' -%}
+          {%- set deps.items = deps.items + ['projects|' ~ (nk(o.project) if o.project | default(none) else '<none>')] -%}
+        {%- endif -%}
+        {%- if keys_resource in ['job_templates', 'workflow_job_templates'] and o.inventory | default(none) -%}
+          {%- set deps.items = deps.items + ['inventory|' ~ nk(o.inventory)] -%}
+        {%- endif -%}
+        {%- if keys_resource == 'job_templates' and o.execution_environment | default(none) -%}
+          {%- set deps.items = deps.items + ['execution_environments|/' ~ o.execution_environment.name] -%}
+        {%- endif -%}
+        {%- if keys_resource == 'projects' and o.default_environment | default(none) -%}
+          {%- set deps.items = deps.items + ['execution_environments|/' ~ o.default_environment.name] -%}
+        {%- endif -%}
+        {%- if keys_resource in ['projects', 'execution_environments'] and o.credential | default(none) -%}
+          {%- set deps.items = deps.items + ['credentials|' ~ credkey(o.credential)] -%}
+        {%- endif -%}
+        {%- if keys_resource == 'inventory_sources' and o.source_project | default(none) -%}
+          {%- set deps.items = deps.items + ['projects|' ~ nk(o.source_project)] -%}
+        {%- endif -%}
+        {%- if keys_resource == 'workflow_job_templates' -%}
+          {%- for n in (o.related | default({})).workflow_nodes | default([]) if n.unified_job_template | default(none) -%}
+            {%- set u = n.unified_job_template -%}
+            {%- if u.type == 'inventory_source' -%}
+              {%- set deps.items = deps.items + ['inventory_sources|' ~ ((u.inventory.organization | default(none)) or {}).name | default('') ~ '/' ~ u.inventory.name ~ '/' ~ u.name] -%}
+            {%- else -%}
+              {%- set deps.items = deps.items + [parent_types.get(u.type, u.type) ~ '|' ~ nk(u)] -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if keys_resource == 'schedules' and not system -%}
+          {%- set deps.items = deps.items + [parent] -%}
+        {%- endif -%}
+        {%- set ns.items = ns.items + [{'key': key, 'organization': org, 'parent': parent, 'system': system,
+                                        'deps': deps.items}] -%}
+      {%- endfor -%}
+      {{ ns.items }}

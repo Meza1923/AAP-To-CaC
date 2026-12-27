@@ -1,0 +1,63 @@
+---
+# Read-only. What ansible.controller.export (awxkit) leaves out and import.yml can restore, written to
+# extras.json by name:
+#   constructed_inventories: each constructed inventory's input inventories, in order. The export
+#   keeps the constructed inventory and its auto-created source, but not its inputs, so it would be
+#   empty on B.
+- name: Read A's constructed inventories (page 1)
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ source_api_prefix }}v2/constructed_inventories/?order_by=id&page_size=200"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  register: extras_first
+  no_log: "{{ hide_output }}"
+
+- name: Read the remaining pages of A's constructed inventories
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ source_api_prefix }}v2/constructed_inventories/?order_by=id&page_size=200&page={{ item }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop: "{{ range(2, ((extras_first.json.count / 200) | round(0, 'ceil') | int) + 1) | list }}"
+  register: extras_more
+  no_log: "{{ hide_output }}"
+
+- name: Read the input inventories of each constructed inventory
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ source_api_prefix }}v2/inventories/{{ item.id }}/input_inventories/?page_size=200"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop: "{{ extras_first.json.results + (extras_more.results | default([]) | map(attribute='json.results') | flatten(levels=1) | list) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: extras_inputs
+  no_log: "{{ hide_output }}"
+
+- name: Stop if a constructed inventory has more than 200 input inventories
+  ansible.builtin.assert:
+    that: item.json.count == item.json.results | length
+    fail_msg: "{{ item.item.name }} has {{ item.json.count }} input inventories; only 200 are read."
+    quiet: true
+  loop: "{{ extras_inputs.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Write extras.json
+  ansible.builtin.copy:
+    content: "{{ extras | to_nice_json }}\n"
+    dest: "{{ export_dir }}/extras.json"
+    mode: '0600'
+  vars:
+    extras:
+      constructed_inventories: >-
+        {%- set ns = namespace(items=[]) -%}
+        {%- for r in extras_inputs.results -%}
+          {%- set ns.items = ns.items + [{'name': r.item.name,
+                'organization': ((r.item.summary_fields | default({})).organization | default({})).name | default(''),
+                'input_inventories': r.json.results | map(attribute='name')
+                                     | zip(r.json.results | map(attribute='summary_fields.organization.name'))
+                                     | map('list') | list}] -%}
+        {%- endfor -%}
+        {{ ns.items }}

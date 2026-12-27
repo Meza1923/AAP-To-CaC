@@ -1,0 +1,397 @@
+---
+- name: "Read {{ resource }}.json"
+  ansible.builtin.set_fact:
+    resource_assets: "{{ lookup('ansible.builtin.file', import_dir ~ '/' ~ resource ~ '.json') | from_json }}"
+  no_log: "{{ hide_output }}"
+
+- name: "Compute stable keys for {{ resource }}"
+  ansible.builtin.include_tasks: object_keys.yml
+  vars:
+    keys_resource: "{{ resource }}"
+    keys_objects: "{{ resource_assets[resource] | default([]) }}"
+
+# The planning pass (import_phase: plan, all types in order) decides which objects to import, and
+# passes 1 and 2 reuse that decision, whatever import_order a run uses. Never overwrite what
+# existed on B before the migration (destination_preexisting.yml), and skip objects B cannot hold:
+# organizations missing on B, personal credentials (users are not migrated), B's own system-job
+# schedules, schedules of protected objects, inventory sources of type "file" (left by
+# awx-manage inventory_import), manual projects (unless import_manual_projects), job templates
+# whose playbook is not in their project on B (tasks/project_playbooks.yml), and objects whose
+# project, inventory, execution environment, credential or workflow node target is not on B.
+# import_replan (import_flow.yml): decide job templates, workflows and schedules again after the
+# playbook check, instead of reusing the first decision.
+# Workflows can run other workflows: they are decided in rounds, so a workflow whose node runs a
+# workflow selected in an earlier round is kept too. The rounds stop when nothing changes.
+- name: "Select the {{ resource }} to import"
+  ansible.builtin.set_fact:
+    import_selection: >-
+      {%- set protected = destination_state.objects[resource] | default([]) -%}
+      {%- set orgs = destination_state.organizations -%}
+      {%- set decided = none if import_replan | default(false) | bool else (import_kept_keys | default({}))[resource] | default(none) -%}
+      {%- set extra_skips = (import_playbook_skips | default({}))[resource] | default({}) -%}
+      {#- Objects B refused in a create pass. A type created in this run uses this run's result only, so
+          what B refused in an earlier run is tried again; any other type uses what earlier runs recorded
+          in import_state_file (import_flow.yml), so nothing is linked to an object that isn't on B. -#}
+      {%- set refused_names = (import_refused | default({})).get(resource, [])
+                              if resource in import_run_create_types | default([])
+                              else (import_refused_earlier | default({})).get(resource, []) -%}
+      {%- set objects = resource_assets[resource] | default([]) -%}
+      {%- set rounds = (objects | length) + 1 if (resource == 'workflow_job_templates' and decided is none) else 1 -%}
+      {%- set ns = namespace(kept=[], kept_keys=[], skipped=[], previous=[], stable=false) -%}
+      {%- for round in range(rounds) if not ns.stable -%}
+        {%- set ns.kept = [] -%}{%- set ns.kept_keys = [] -%}{%- set ns.skipped = [] -%}
+        {%- for o in objects -%}
+          {%- set k = object_keys[loop.index0] -%}
+          {%- set reason = namespace(text='') -%}
+          {%- if decided is not none -%}
+            {%- if k.key not in decided -%}{%- set reason.text = 'skipped in pass 1' -%}{%- endif -%}
+          {%- elif k.key in protected -%}
+            {%- set reason.text = 'existed on B before the migration, not overwritten' -%}
+          {%- elif k.system -%}
+            {%- set reason.text = 'system job schedule, B keeps its own' -%}
+          {%- elif resource == 'credentials' and k.organization == '' -%}
+            {%- set reason.text = 'no organization (personal credential), users are not migrated' -%}
+          {#- first-import.yml (import_require_secrets): an export made without secret recovery has
+              "$encrypted$" instead of the secret values; such objects are left for a later import. -#}
+          {%- elif import_require_secrets | default(false) | bool and resource in ['credentials', 'notification_templates']
+                   and '"$encrypted$"' in ((o.inputs if resource == 'credentials' else o.notification_configuration) | default({}) | to_json) -%}
+            {%- set reason.text = 'its secret values are not in this export (exported without secret recovery)' -%}
+          {%- elif k.organization and k.organization not in orgs -%}
+            {%- set reason.text = 'organization ' ~ k.organization ~ ' does not exist on B' -%}
+          {%- elif resource == 'inventory_sources' and o.source | default('') == 'file' -%}
+            {%- set reason.text = 'inventory source of type "file", left by awx-manage inventory_import; B cannot hold it (the hosts and groups it loaded are imported with the inventory)' -%}
+          {%- elif resource == 'projects' and o.scm_type | default('') == '' and not import_manual_projects | default(false) | bool -%}
+            {%- set reason.text = 'manual project (local path ' ~ o.local_path | default('') ~ '): copy that directory into the projects directory on B, then run with -e import_manual_projects=true' -%}
+          {%- elif k.key in extra_skips -%}
+            {%- set reason.text = extra_skips[k.key] -%}
+          {%- elif k.key in refused_names -%}
+            {%- set reason.text = 'B refused it when it was created (the error is under "failures" in the report)' -%}
+          {%- else -%}
+            {%- if k.parent -%}
+              {%- set parent_type, parent_key = k.parent.split('|', 1) -%}
+              {%- if parent_key in destination_state.objects[parent_type] | default([]) -%}
+                {%- set reason.text = 'belongs to ' ~ parent_key ~ ', which existed on B before the migration' -%}
+              {%- endif -%}
+            {%- endif -%}
+            {%- for dep in k.deps if not reason.text -%}
+              {%- set dep_type, dep_key = dep.split('|', 1) -%}
+              {%- if dep_key == '<none>' -%}
+                {%- set reason.text = 'has no ' ~ dep_type[:-1] ~ ' on A' -%}
+              {%- elif dep_key not in import_available[dep_type] | default([])
+                       and not (dep_type == resource and dep_key in ns.previous) -%}
+                {%- set reason.text = 'needs ' ~ dep_type ~ ' ' ~ dep_key ~ ', which is not on B' -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- if reason.text -%}
+            {%- set ns.skipped = ns.skipped + [{'key': k.key, 'reason': reason.text}] -%}
+          {%- else -%}
+            {#- A credential owned by a team carries both its organization and the team; B accepts
+                only one owner. Keep the organization: the team keeps its access through its role
+                on the credential, which teams.yml restores. -#}
+            {%- if resource == 'credentials' and o.team is defined and k.organization -%}
+              {%- set o = o | dict2items | rejectattr('key', 'equalto', 'team') | list | items2dict -%}
+            {%- endif -%}
+            {%- set ns.kept = ns.kept + [o] -%}
+            {%- set ns.kept_keys = ns.kept_keys + [k.key] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set ns.stable = ns.kept_keys == ns.previous -%}
+        {%- set ns.previous = ns.kept_keys -%}
+      {%- endfor -%}
+      {{ {'kept': ns.kept, 'kept_keys': ns.kept_keys, 'skipped': ns.skipped} }}
+  no_log: "{{ hide_output }}"
+
+# B's protected objects stay available; everything else is what this decision kept. Written from
+# scratch, so a second decision (import_replan) can also remove objects.
+- name: "Record the {{ resource }} selected and left out"
+  ansible.builtin.set_fact:
+    import_kept_keys: "{{ import_kept_keys | default({}) | combine({resource: import_selection.kept_keys}) }}"
+    import_available: >-
+      {{ import_available | combine({resource: (destination_state.objects[resource] | default([]) + import_selection.kept_keys) | unique}) }}
+    import_skipped: "{{ import_skipped | default({}) | combine({resource: import_selection.skipped}) }}"
+  when: import_phase == 'plan'
+
+# A job template holds at most one credential per credential type, except Vault credentials with
+# different vault IDs. A has some with more (made by an older version or outside the API); B
+# refuses them. The first one of each type is kept and the others are reported.
+- name: Read the vault IDs of the Vault credentials
+  ansible.builtin.set_fact:
+    import_vault_ids: >-
+      {%- set ns = namespace(map={}) -%}
+      {%- for c in (lookup('ansible.builtin.file', import_dir ~ '/credentials.json') | from_json).credentials
+            if c.credential_type.kind == 'vault' -%}
+        {%- set ns.map = ns.map | combine({((c.organization | default(none)) or {}).name | default('') ~ '/'
+                                            ~ c.credential_type.name ~ '/' ~ c.name: (c.inputs | default({})).vault_id | default('')}) -%}
+      {%- endfor -%}
+      {{ ns.map }}
+  when: import_phase == 'restore' and resource == 'job_templates'
+  no_log: "{{ hide_output }}"
+
+# Pass 2 only: references inside related lists (a job template's credentials and notification
+# templates) to objects that are not on B would make the import fail. Remove them and report them.
+# The same for the prompts of workflow nodes and schedules (also the schedules nested under job
+# templates, workflows, projects and inventory sources): a credential prompt that isn't on B makes the
+# import fail, and an inventory or execution environment prompt that isn't on B is silently set to
+# empty by awxkit, which would change what the node or schedule runs.
+- name: "Remove references to objects that are not on B from the {{ resource }}"
+  ansible.builtin.set_fact:
+    import_related_fix: >-
+      {%- macro nk(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.name }}{%- endmacro -%}
+      {%- macro credkey(r) -%}{{ ((r.organization | default(none)) or {}).name | default('') }}/{{ r.credential_type.name }}/{{ r.name }}{%- endmacro -%}
+      {#- Returns {"p": the prompt holder without references to objects that aren't on B, "dropped": [...]} as JSON. -#}
+      {%- macro clean_prompts(p, owner) -%}
+        {%- set d = namespace(p=p, items=[]) -%}
+        {%- if p.inventory is defined and p.inventory is mapping and nk(p.inventory) not in import_available.inventory | default([]) -%}
+          {%- set d.items = d.items + [{'object': owner, 'field': 'inventory prompt', 'reference': nk(p.inventory)}] -%}
+          {%- set d.p = d.p | combine({'inventory': none}) -%}
+        {%- endif -%}
+        {%- if p.execution_environment is defined and p.execution_environment is mapping
+               and ('/' ~ p.execution_environment.name) not in import_available.execution_environments | default([]) -%}
+          {%- set d.items = d.items + [{'object': owner, 'field': 'execution environment prompt', 'reference': p.execution_environment.name}] -%}
+          {%- set d.p = d.p | combine({'execution_environment': none}) -%}
+        {%- endif -%}
+        {%- set creds = (p.related | default({})).credentials | default(none) -%}
+        {%- if creds is sequence and creds is not string -%}
+          {%- set keep = namespace(items=[]) -%}
+          {%- for i in creds -%}
+            {%- if credkey(i) in import_available.credentials | default([]) -%}
+              {%- set keep.items = keep.items + [i] -%}
+            {%- else -%}
+              {%- set d.items = d.items + [{'object': owner, 'field': 'credential prompt', 'reference': credkey(i)}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set d.p = d.p | combine({'related': p.related | combine({'credentials': keep.items})}) -%}
+        {%- endif -%}
+        {{ {'p': d.p, 'dropped': d.items} | to_json }}
+      {%- endmacro -%}
+      {%- set ns = namespace(objects=[], dropped=[]) -%}
+      {%- for o in import_selection.kept -%}
+        {%- set rel = namespace(value=(o.related | default({}))) -%}
+        {%- for field, items in (o.related | default({})).items() if items is sequence and items is not string -%}
+          {%- if field in ['credentials', 'galaxy_credentials'] or field.startswith('notification_templates_') -%}
+            {%- set typ = 'credentials' if 'credentials' in field else 'notification_templates' -%}
+            {%- set keep = namespace(items=[]) -%}
+            {%- for i in items -%}
+              {%- set key = credkey(i) if typ == 'credentials' else nk(i) -%}
+              {%- if key in import_available[typ] | default([]) -%}
+                {%- set keep.items = keep.items + [i] -%}
+              {%- else -%}
+                {%- set ns.dropped = ns.dropped + [{'object': o.name, 'field': field, 'reference': key}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if field == 'credentials' and resource == 'job_templates' -%}
+              {%- set one = namespace(items=[], seen=[]) -%}
+              {%- for i in keep.items -%}
+                {%- set slot = ('vault/' ~ (import_vault_ids | default({})).get(credkey(i), '')) if i.credential_type.kind == 'vault'
+                               else ('type/' ~ i.credential_type.kind ~ '/' ~ i.credential_type.name) -%}
+                {%- if slot in one.seen -%}
+                  {%- set ns.dropped = ns.dropped + [{'object': o.name, 'field': 'credentials (second credential of the same type)', 'reference': credkey(i)}] -%}
+                {%- else -%}
+                  {%- set one.items = one.items + [i] -%}{%- set one.seen = one.seen + [slot] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set keep.items = one.items -%}
+            {%- endif -%}
+            {%- set rel.value = rel.value | combine({field: keep.items}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {#- The export writes survey password defaults as "$encrypted$", which the API refuses for a
+            new survey. Keep the question, clear its default, and report it. -#}
+        {%- set survey = (o.related | default({})).survey_spec | default(none) -%}
+        {%- if survey and survey.spec | default([]) | selectattr('default', 'defined') | selectattr('default', 'equalto', '$encrypted$') | list | length > 0 -%}
+          {%- set qs = namespace(items=[]) -%}
+          {%- for q in survey.spec -%}
+            {%- if q.default | default('') == '$encrypted$' -%}
+              {%- set ns.dropped = ns.dropped + [{'object': o.name, 'field': 'survey_spec password default', 'reference': q.variable}] -%}
+              {%- set q = q | combine({'default': ''}) -%}
+            {%- endif -%}
+            {%- set qs.items = qs.items + [q] -%}
+          {%- endfor -%}
+          {%- set rel.value = rel.value | combine({'survey_spec': survey | combine({'spec': qs.items})}) -%}
+        {%- endif -%}
+        {%- for list_field in ['workflow_nodes', 'schedules'] if rel.value[list_field] is defined and rel.value[list_field] is sequence -%}
+          {%- set cleaned = namespace(items=[]) -%}
+          {%- for n in rel.value[list_field] -%}
+            {%- set c = clean_prompts(n, o.name ~ (' node ' ~ n.identifier | default('') if list_field == 'workflow_nodes' else ' schedule ' ~ n.name | default(''))) | from_json -%}
+            {%- set ns.dropped = ns.dropped + c.dropped -%}
+            {%- set cleaned.items = cleaned.items + [c.p] -%}
+          {%- endfor -%}
+          {%- set rel.value = rel.value | combine({list_field: cleaned.items}) -%}
+        {%- endfor -%}
+        {%- set o = o | combine({'related': rel.value}) if o.related is defined else o -%}
+        {%- if resource == 'schedules' -%}
+          {#- A top-level schedule's own prompts; its credential prompts were filtered above. -#}
+          {%- set c = clean_prompts(o, 'schedule ' ~ o.name) | from_json -%}
+          {%- set ns.dropped = ns.dropped + c.dropped -%}
+          {%- set o = c.p -%}
+        {%- endif -%}
+        {%- set ns.objects = ns.objects + [o] -%}
+      {%- endfor -%}
+      {{ {'objects': ns.objects, 'dropped': ns.dropped} }}
+  when: import_phase == 'restore'
+  no_log: "{{ hide_output }}"
+
+- name: "Record the references removed from the {{ resource }}"
+  ansible.builtin.set_fact:
+    import_dropped_references: >-
+      {{ import_dropped_references | default({}) | combine({resource: import_related_fix.dropped}) }}
+  when: import_phase == 'restore'
+
+- name: "{{ 'Restore' if (import_phase == 'restore') else 'Create' }} {{ resource }}"
+  ansible.controller.import:
+    assets: "{{ {resource: resource_objects} }}"
+  vars:
+    # Related objects can reference later resource types. An organization's
+    # default environment also depends on an execution environment created later.
+    deferred_fields: "{{ ['related', 'default_environment'] if resource == 'organizations' else ['related'] }}"
+    selected_objects: >-
+      {{ import_related_fix.objects if (import_phase == 'restore') else
+         import_selection.kept
+         | map('dict2items')
+         | map('rejectattr', 'key', 'in', deferred_fields)
+         | map('list')
+         | map('items2dict') | list }}
+    # The export gives schedules of inventory sources and projects the inventory as a prompt,
+    # which the API refuses for those types ("Field is not allowed on launch"). They cannot use
+    # prompts, so the value is dropped (null) for those schedules.
+    no_prompt_types: [inventory_source, project]
+    # The export also fills a job template schedule's inventory from the template's own inventory
+    # (the schedule's related link) when the schedule has no inventory prompt. Such a value
+    # equals the template's inventory and changes nothing, so it is dropped as well; a genuine
+    # prompt with a different inventory is kept.
+    template_inventory: >-
+      {%- set ns = namespace(map={}) -%}
+      {%- if resource in ['schedules', 'job_templates'] -%}
+        {%- for jt in (lookup('ansible.builtin.file', import_dir ~ '/job_templates.json') | from_json).job_templates -%}
+          {%- set ns.map = ns.map | combine({jt.name: (jt.inventory | default(none) or {}).name | default('')}) -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ ns.map }}
+    schedules_fixed_json: >-
+      {%- set ns = namespace(items=[]) -%}
+      {%- for obj in selected_objects -%}
+        {%- set ujt = obj.unified_job_template | default({}) or {} -%}
+        {%- if resource == 'schedules' and ujt.type | default('') in no_prompt_types -%}
+          {%- set obj = obj | combine({'inventory': none}) -%}
+        {%- elif resource == 'schedules' and ujt.type | default('') == 'job_template'
+                 and (obj.inventory | default(none) or {}).name | default('') == template_inventory.get(ujt.name, '<none>') -%}
+          {%- set obj = obj | combine({'inventory': none}) -%}
+        {%- elif resource in ['inventory_sources', 'projects'] and (obj.related | default({})).schedules | default([]) | length > 0 -%}
+          {%- set obj = obj | combine({'related': {'schedules': obj.related.schedules | map('combine', {'inventory': none}) | list}}, recursive=true) -%}
+        {%- elif resource == 'job_templates' and (obj.related | default({})).schedules | default([]) | length > 0 -%}
+          {%- set fixed = namespace(items=[]) -%}
+          {%- for sc in obj.related.schedules -%}
+            {%- if (sc.inventory | default(none) or {}).name | default('') == (obj.inventory | default(none) or {}).name | default('<none>') -%}
+              {%- set sc = sc | combine({'inventory': none}) -%}
+            {%- endif -%}
+            {%- set fixed.items = fixed.items + [sc] -%}
+          {%- endfor -%}
+          {%- set obj = obj | combine({'related': {'schedules': fixed.items}}, recursive=true) -%}
+        {%- endif -%}
+        {%- set ns.items = ns.items + [obj] -%}
+      {%- endfor -%}
+      {{ ns.items | to_json }}
+    # Sets enabled=false on top-level schedules and on schedules nested under
+    # related.schedules (projects, inventory sources, job and workflow templates).
+    schedules_disabled_json: >-
+      {%- set ns = namespace(items=[]) -%}
+      {%- for obj in schedules_fixed_json | from_json -%}
+        {%- if resource == 'schedules' -%}
+          {%- set obj = obj | combine({'enabled': false}) -%}
+        {%- elif (obj.related | default({})).schedules | default([]) | length > 0 -%}
+          {%- set obj = obj | combine({'related': {'schedules': obj.related.schedules | map('combine', {'enabled': false}) | list}}, recursive=true) -%}
+        {%- endif -%}
+        {%- set ns.items = ns.items + [obj] -%}
+      {%- endfor -%}
+      {{ ns.items | to_json }}
+    resource_objects: "{{ (schedules_fixed_json | from_json) if import_schedules_enabled | bool else (schedules_disabled_json | from_json) }}"
+  when: import_phase != 'plan' and import_selection.kept | length > 0
+  register: import_result
+  # One object B refuses must not stop the run: awxkit has already imported the others of this
+  # type, and the later types and passes still run. The errors are collected, written to the
+  # report, and the run fails at the end (import_flow.yml).
+  ignore_errors: true
+  no_log: "{{ hide_output }}"
+
+# Error lines name the object and give the API's answer. For types with secrets only the object
+# and the HTTP status are kept, so nothing an API answer might echo reaches the report.
+- name: "Record why the {{ import_phase }} pass of {{ resource }} failed"
+  ansible.builtin.set_fact:
+    import_failures: "{{ import_failures | default([]) + [{'pass': import_phase, 'type': resource, 'errors': failure_lines}] }}"
+  vars:
+    # Folded blocks keep backslashes as written: single backslashes in the patterns, splitlines()
+    # instead of split('\n') (tested in the lab).
+    raw_lines: >-
+      {{ (import_result.msg | default('failed without a message') | string).splitlines() | map('trim') | select | list }}
+    failure_lines: >-
+      {{ raw_lines | map('regex_replace', '^(?!.*\(\d{3}\) received).*$', '(details hidden for this type)')
+         | map('regex_replace', '^(.*?\(\d{3}\) received).*$', '\1') | list
+         if resource in ['credentials', 'notification_templates']
+         else raw_lines | map('truncate', 600) | list }}
+  when: import_result is failed
+  no_log: "{{ hide_output and resource in ['credentials', 'notification_templates'] }}"
+
+# The objects B refused in a create pass, so import_flow.yml can leave out what depends on them (for
+# example a workflow node on a job template B refused) instead of creating it with an empty reference.
+# The error lines ('<prefix>v2/<type>/ "<name>": ...') give only the name (taken between the quotes: a
+# regex backreference such as '\1' becomes a control character inside a Jinja statement). Each selected object with
+# that name is looked up on B by its whole key (organization, and type or inventory where they're part
+# of it), and only the ones that aren't on B are recorded, so a same-name object of another
+# organization isn't affected.
+- name: "Find the {{ resource }} that B refused"
+  ansible.builtin.set_fact:
+    refused_candidates: >-
+      {%- set names = (import_result.msg | default('') | string).splitlines()
+            | select('match', '^' ~ (destination_api_prefix | regex_escape) ~ 'v2/' ~ ('inventories' if resource == 'inventory' else resource) ~ '/ "')
+            | map('split', '"') | map(attribute='1') | list -%}
+      {%- set ns = namespace(items=[]) -%}
+      {#- No filter on the loop: loop.index0 must stay aligned with kept_keys. -#}
+      {%- for o in import_selection.kept -%}
+        {%- set key = import_selection.kept_keys[loop.index0] -%}
+        {%- if o.name in names -%}
+        {%- set org = key[:-((o.name | length) + 1)] -%}
+        {%- if resource == 'credential_types' -%}
+          {%- set q = {'name': o.name, 'kind': o.kind} -%}
+        {%- elif resource == 'credentials' -%}
+          {%- set q = {'name': o.name, 'organization__name': ((o.organization | default(none)) or {}).name | default(''),
+                       'credential_type__name': o.credential_type.name} -%}
+        {%- elif resource == 'execution_environments' -%}
+          {%- set q = {'name': o.name} -%}
+        {%- elif resource == 'inventory_sources' -%}
+          {%- set inv = o.inventory | default({}) or {} -%}
+          {%- set q = {'name': o.name, 'inventory__name': inv.name | default(''),
+                       'inventory__organization__name': ((inv.organization | default(none)) or {}).name | default('')} -%}
+        {%- else -%}
+          {%- set q = {'name': o.name, 'organization__name': org} -%}
+        {%- endif -%}
+        {%- set ns.items = ns.items + [{'key': key, 'query': q}] -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.items }}
+  when: import_result is failed and import_phase == 'create'
+  no_log: "{{ hide_output }}"
+
+- name: "Check on B which of the refused {{ resource }} are missing (read-only)"
+  ansible.builtin.uri:
+    url: >-
+      {{ destination_host }}{{ destination_api_prefix }}v2/{{ 'inventories' if resource == 'inventory' else resource }}/?{{
+      item.query | dict2items | map(attribute='key') | zip(item.query | dict2items | map(attribute='value') | map('urlencode'))
+      | map('join', '=') | join('&') }}
+    headers:
+      Authorization: "Bearer {{ destination_token }}"
+    validate_certs: "{{ destination_validate_certs | bool }}"
+  loop: "{{ refused_candidates | default([]) }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: refused_lookup
+  when: import_result is failed and import_phase == 'create'
+  no_log: "{{ hide_output }}"
+
+- name: "Remember the {{ resource }} that B refused"
+  ansible.builtin.set_fact:
+    import_refused: >-
+      {{ import_refused | default({}) | combine({resource: ((import_refused | default({}))[resource] | default([])
+         + (refused_lookup.results | default([]) | selectattr('json.count', 'defined') | selectattr('json.count', 'equalto', 0)
+            | map(attribute='item.key') | list)) | unique}) }}
+  when: import_result is failed and import_phase == 'create'

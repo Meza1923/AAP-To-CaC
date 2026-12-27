@@ -1,0 +1,105 @@
+---
+# First, partial import from an export you already have, also one made by the original
+# export.yml or without secret recovery. Imports everything that needs no secret and no manual
+# fix; leaves the rest for import.yml with a fresh export (RUNBOOK.md).
+#   ansible-playbook -i localhost, first-import.yml --vault-password-file <file> -e @<migration.yml>
+# Differences from import.yml:
+#   - credentials and notification templates whose secret values are not in the export
+#     ("$encrypted$") are skipped, and so is everything that needs them (for example a project
+#     whose SCM credential is skipped, then the job templates of that project);
+#   - the report is first-import-report.json.
+# Everything else is as in import.yml: B's existing objects are never overwritten (same
+# import_protect_file), objects whose organization or dependency is missing on B are skipped,
+# schedules are imported disabled. Running import.yml later imports the rest and updates what
+# this run created.
+- name: First import of the objects that need no secrets into B
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    # Override with -e destination_vault_file=/secure/destination_vault.yml to keep secrets outside this directory.
+    - "{{ destination_vault_file | default('vars/destination_vault.yml') }}"
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    # B's gateway origin, without an /api path.
+    destination_host: https://aap.example.internal
+    # Secret: defined in the vault file vars/destination_vault.yml.
+    destination_token: "{{ vault_destination_token }}"
+    destination_api_prefix: /api/controller/
+    destination_validate_certs: true
+    # The directory transferred from A's bastion.
+    import_dir: "{{ playbook_dir }}/artifacts"
+    # Imported schedules are disabled by default so B doesn't run jobs alongside A.
+    # Enable them on B at cutover. Re-running the import disables them again.
+    import_schedules_enabled: false
+    # Types not imported here. Organizations and teams belong to B's gateway in AAP 2.5+:
+    # create them on B first (objects in organizations missing on B are skipped and reported).
+    import_skip_types: [organizations, teams]
+    # Record of what existed on B before the first migration write. Created on the first run,
+    # reused by every later run. Those objects are never overwritten.
+    import_protect_file: "{{ import_dir }}/destination-preexisting.json"
+    # Order of the planning pass. Always all types, so a partial import_order decides the same way.
+    import_plan_order: [credential_types, organizations, teams, credentials, execution_environments,
+                        notification_templates, projects, inventory, inventory_sources, job_templates,
+                        workflow_job_templates, schedules]
+    # Types recorded in import_protect_file. Always all of them, whatever import_order a run uses.
+    import_protect_types: [organizations, teams, credential_types, credentials, execution_environments,
+                           notification_templates, projects, inventory, inventory_sources, job_templates,
+                           workflow_job_templates, schedules]
+    # Names of the objects left out of the import, with the reason.
+    import_report_file: "{{ import_dir }}/first-import-report.json"
+    # Skip credentials and notification templates whose secret values are not in the export.
+    import_require_secrets: true
+    # true shows module output, which can include credential secrets. Troubleshooting only.
+    migration_debug: false
+    hide_output: "{{ not (migration_debug | bool) }}"
+    # Types created before the playbook check (tasks/project_playbooks.yml). The check waits for the
+    # projects' sync on B, then leaves out job templates whose playbook is not in their project on B.
+    import_before_playbook_check: [credential_types, organizations, teams, credentials, execution_environments,
+                                   notification_templates, projects]
+    import_playbook_check: true
+    # Seconds to wait for each project's sync on B before its job templates are reported as not checked.
+    import_project_sync_timeout: 600
+    # Manual projects (no SCM, a local directory) need that directory on B first. Copy it into B's
+    # projects directory, then set true.
+    import_manual_projects: false
+    # Phased import (RUNBOOK §6): import_create runs the create pass for the types in import_order,
+    # import_restore the relationships pass (labels, surveys, credentials, hosts and groups, workflow
+    # nodes, schedules, constructed inventory inputs). For example three runs with import_restore=false,
+    # each with part of the types in import_order, then one run with import_create=false.
+    import_create: true
+    import_restore: true
+    # Which types were created and which objects B refused, per export, for later phased runs.
+    import_state_file: "{{ import_dir }}/import-state.json"
+    # A relationships-only run stops if a type in import_order was never created. true skips that check
+    # (for types created before the state file existed).
+    import_force_restore: false
+    # Word used in the final message.
+    import_title: First import
+    import_order:
+      - credential_types
+      - organizations
+      - teams
+      - credentials
+      - execution_environments
+      - notification_templates
+      - projects
+      - inventory
+      - inventory_sources
+      - job_templates
+      - workflow_job_templates
+      - schedules
+  module_defaults:
+    ansible.controller.import: &destination_controller
+      controller_host: "{{ destination_host }}"
+      controller_oauthtoken: "{{ destination_token }}"
+      validate_certs: "{{ destination_validate_certs | bool }}"
+    # Read-only: records B's pre-existing objects (tasks/destination_preexisting.yml).
+    ansible.controller.export: *destination_controller
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: "{{ destination_api_prefix }}"
+    AWXKIT_API_BASE_PATH: "{{ destination_api_prefix }}"
+  tasks:
+    # The whole import (shared by the four import playbooks): tasks/import_flow.yml
+    - name: Import into B
+      ansible.builtin.include_tasks: tasks/import_flow.yml

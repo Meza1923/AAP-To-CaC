@@ -1,0 +1,5 @@
+---
+# Template for vars/destination_vault.yml (B's bastion). Create the real file encrypted:
+#   ansible-vault create vars/destination_vault.yml
+# and put this inside it:
+vault_destination_token: "<administrator API token for B>"

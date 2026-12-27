@@ -1,0 +1,298 @@
+---
+# Final step, after import.yml: creates A's teams on B and gives them their permissions, built-in
+# and custom roles alike, from teams.json and team-roles.json in the export directory.
+#   ansible-playbook -i localhost, teams.yml --vault-password-file <file> -e import_dir=<export dir>
+# Teams belong to B's gateway (ansible.platform.team). Custom role definitions and role assignments
+# on controller objects use ansible.controller.role_definition and role_team_assignment.
+# Never changed: teams that existed on B before the migration (import_protect_file) and custom role
+# definitions that already exist on B. Assignments whose team, role or object is not on B are
+# skipped and listed in teams-report.json.
+- name: Create teams on B and give them their permissions
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ destination_vault_file | default('vars/destination_vault.yml') }}"
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    destination_host: https://aap.example.internal
+    destination_token: "{{ vault_destination_token }}"
+    destination_api_prefix: /api/controller/
+    destination_validate_certs: true
+    import_dir: "{{ playbook_dir }}/artifacts"
+    import_protect_file: "{{ import_dir }}/destination-preexisting.json"
+    teams_report_file: "{{ import_dir }}/teams-report.json"
+    # false: role assignments on objects that existed on B before the migration are skipped and
+    # reported (they would change a pre-existing object). true: apply them as well.
+    teams_assign_on_preexisting: false
+    # gateway: every role assignment goes through B's gateway (ansible.platform.role_team_assignment),
+    # as the AAP 2.7 UI does. controller: roles on controller objects go through the controller
+    # (ansible.controller.role_team_assignment). On AAP 2.7 the controller path made the controller
+    # add a second assignment with any custom role that has the same permissions as the built-in one.
+    teams_assign_api: gateway
+    # role assignment content type -> type name in the protection record
+    protect_types:
+      awx.jobtemplate: job_templates
+      awx.workflowjobtemplate: workflow_job_templates
+      awx.project: projects
+      awx.inventory: inventory
+      awx.credential: credentials
+      awx.notificationtemplate: notification_templates
+      awx.executionenvironment: execution_environments
+    migration_debug: false
+    hide_output: "{{ not (migration_debug | bool) }}"
+    ctrl: "{{ destination_host }}{{ destination_api_prefix }}v2/"
+    gateway: "{{ destination_host }}/api/gateway/v1/"
+    api_headers:
+      Authorization: "Bearer {{ destination_token }}"
+    # role assignment content type -> controller list endpoint (and whether it has an organization)
+    controller_types:
+      awx.jobtemplate: {endpoint: job_templates, org: true}
+      awx.workflowjobtemplate: {endpoint: workflow_job_templates, org: true}
+      awx.project: {endpoint: projects, org: true}
+      awx.inventory: {endpoint: inventories, org: true}
+      awx.credential: {endpoint: credentials, org: true}
+      awx.notificationtemplate: {endpoint: notification_templates, org: true}
+      awx.executionenvironment: {endpoint: execution_environments, org: true}
+      awx.instancegroup: {endpoint: instance_groups, org: false}
+    # content types whose roles belong to the gateway
+    gateway_types:
+      shared.organization: organizations
+      shared.team: teams
+  module_defaults:
+    ansible.platform.team: &gateway
+      aap_hostname: "{{ destination_host }}"
+      aap_token: "{{ destination_token }}"
+      aap_validate_certs: "{{ destination_validate_certs | bool }}"
+    ansible.platform.role_team_assignment: *gateway
+    ansible.controller.role_definition: &controller
+      controller_host: "{{ destination_host }}"
+      controller_oauthtoken: "{{ destination_token }}"
+      validate_certs: "{{ destination_validate_certs | bool }}"
+    ansible.controller.role_team_assignment: *controller
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: "{{ destination_api_prefix }}"
+  tasks:
+    - name: Require ansible-core 2.16 or later (needed by ansible.platform)
+      ansible.builtin.assert:
+        that: ansible_version.full is version('2.16.0', '>=')
+        fail_msg: "teams.yml needs ansible-core 2.16 or later; this bastion runs {{ ansible_version.full }}."
+        quiet: true
+
+    - name: Require the export files and the record of B's pre-existing objects
+      ansible.builtin.assert:
+        that:
+          - (import_dir ~ '/teams.json') is file
+          - (import_dir ~ '/team-roles.json') is file
+          - import_protect_file is file
+        fail_msg: >-
+          Run import.yml first (it writes {{ import_protect_file }}), with an export made by
+          export.yml with export_team_roles enabled (it writes team-roles.json).
+        quiet: true
+
+    - name: Read the teams, their permissions and B's pre-existing objects
+      ansible.builtin.set_fact:
+        exported_teams: "{{ (lookup('ansible.builtin.file', import_dir ~ '/teams.json') | from_json).teams }}"
+        team_roles: "{{ lookup('ansible.builtin.file', import_dir ~ '/team-roles.json') | from_json }}"
+        destination_state: "{{ lookup('ansible.builtin.file', import_protect_file) | from_json }}"
+
+    - name: Select the teams to create
+      ansible.builtin.set_fact:
+        team_plan: >-
+          {%- set ns = namespace(create=[], skipped=[]) -%}
+          {%- for t in exported_teams -%}
+            {%- set org = (t.organization | default({}) or {}).name | default('') -%}
+            {%- set key = org ~ '/' ~ t.name -%}
+            {%- if key in destination_state.objects.teams | default([]) -%}
+              {%- set ns.skipped = ns.skipped + [{'team': key, 'reason': 'existed on B before the migration, not changed'}] -%}
+            {%- elif org not in destination_state.organizations -%}
+              {%- set ns.skipped = ns.skipped + [{'team': key, 'reason': 'organization ' ~ org ~ ' does not exist on B'}] -%}
+            {%- else -%}
+              {%- set ns.create = ns.create + [{'name': t.name, 'organization': org, 'description': t.description | default('')}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'create': ns.create, 'skipped': ns.skipped} }}
+
+    - name: Create the teams on B's gateway
+      ansible.platform.team:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization }}"
+        description: "{{ item.description }}"
+        state: present
+      loop: "{{ team_plan.create }}"
+      loop_control:
+        label: "{{ item.organization }} / {{ item.name }}"
+
+    # The gateway sends new teams to the controller on its own; wait, then keep both IDs.
+    - name: Wait until B's controller has each team
+      ansible.builtin.uri:
+        url: "{{ ctrl }}teams/?name={{ item.name | urlencode }}&organization__name={{ item.organization | urlencode }}"
+        headers: "{{ api_headers }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      register: controller_teams
+      until: controller_teams.json.count | default(0) == 1
+      retries: 30
+      delay: 5
+      loop: "{{ team_plan.create }}"
+      loop_control:
+        label: "{{ item.organization }} / {{ item.name }}"
+      no_log: "{{ hide_output }}"
+
+    - name: Look up the teams on B's gateway
+      ansible.builtin.uri:
+        url: "{{ gateway }}teams/?name={{ item.name | urlencode }}&organization__name={{ item.organization | urlencode }}"
+        headers: "{{ api_headers }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      register: gateway_teams
+      loop: "{{ team_plan.create }}"
+      loop_control:
+        label: "{{ item.organization }} / {{ item.name }}"
+      no_log: "{{ hide_output }}"
+
+    - name: Index the team IDs
+      ansible.builtin.set_fact:
+        team_ids: >-
+          {%- set ns = namespace(map={}) -%}
+          {%- for r in controller_teams.results -%}
+            {%- set g = gateway_teams.results[loop.index0].json.results -%}
+            {%- set ns.map = ns.map | combine({r.item.organization ~ '/' ~ r.item.name:
+                  {'controller': r.json.results[0].id, 'gateway': (g[0].id if g | length == 1 else none)}}) -%}
+          {%- endfor -%}
+          {{ ns.map }}
+
+    - name: Keep the assignments of the teams created here
+      ansible.builtin.set_fact:
+        wanted_assignments: >-
+          {%- set ns = namespace(items=[]) -%}
+          {%- for a in team_roles.assignments if (a.team_organization ~ '/' ~ a.team) in team_ids -%}
+            {%- set ns.items = ns.items + [a] -%}
+          {%- endfor -%}
+          {{ ns.items }}
+
+    # Custom role definitions: create the ones these assignments use, if B doesn't have them.
+    - name: Check which custom role definitions exist on B
+      ansible.builtin.uri:
+        url: "{{ ctrl }}role_definitions/?name={{ item.name | urlencode }}"
+        headers: "{{ api_headers }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      register: existing_roles
+      loop: >-
+        {{ team_roles.custom_role_definitions
+           | selectattr('name', 'in', wanted_assignments | rejectattr('managed') | map(attribute='role_definition') | list)
+           | list }}
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: "{{ hide_output }}"
+
+    - name: Create the missing custom role definitions
+      ansible.controller.role_definition:
+        name: "{{ item.item.name }}"
+        description: "{{ item.item.description | default('') }}"
+        content_type: "{{ item.item.content_type }}"
+        permissions: "{{ item.item.permissions }}"
+        state: present
+      loop: "{{ existing_roles.results | selectattr('json.count', 'equalto', 0) | list }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Note custom role definitions that B already had (not changed)
+      ansible.builtin.set_fact:
+        roles_kept: >-
+          {%- set ns = namespace(items=[]) -%}
+          {%- for r in existing_roles.results if r.json.count > 0 -%}
+            {%- set b = r.json.results[0] -%}
+            {%- set ns.items = ns.items + [{'role': r.item.name,
+                  'same_permissions': (b.permissions | sort) == (r.item.permissions | sort)}] -%}
+          {%- endfor -%}
+          {{ ns.items }}
+
+    # Objects are found by name within their organization, the same way the import matched them.
+    - name: Look up the objects of the assignments on B
+      ansible.builtin.uri:
+        url: >-
+          {%- if item.content_type in gateway_types -%}
+            {{ gateway }}{{ gateway_types[item.content_type] }}/?name={{ item.object_name | urlencode }}
+            {%- if item.object_organization -%}&organization__name={{ item.object_organization | urlencode }}{%- endif -%}
+          {%- else -%}
+            {%- set t = controller_types.get(item.content_type, {'endpoint': 'unsupported', 'org': false}) -%}
+            {{ ctrl }}{{ t.endpoint }}/?name={{ item.object_name | urlencode }}
+            {%- if t.org -%}
+              {%- if item.object_organization -%}&organization__name={{ item.object_organization | urlencode }}
+              {%- else -%}&organization__isnull=true{%- endif -%}
+            {%- endif -%}
+          {%- endif -%}
+        headers: "{{ api_headers }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+        status_code: [200, 404]
+      register: assignment_objects
+      loop: "{{ wanted_assignments }}"
+      loop_control:
+        label: "{{ item.team }}: {{ item.role_definition }} on {{ item.content_type }} {{ item.object_name }}"
+      no_log: "{{ hide_output }}"
+
+    - name: Plan the assignments
+      ansible.builtin.set_fact:
+        assignment_plan: >-
+          {%- set ns = namespace(controller=[], gateway=[], skipped=[]) -%}
+          {%- set kept = roles_kept | selectattr('same_permissions', 'equalto', false) | map(attribute='role') | list -%}
+          {%- for r in assignment_objects.results -%}
+            {%- set a = r.item -%}
+            {%- set label = a.team_organization ~ '/' ~ a.team ~ ': ' ~ a.role_definition ~ ' on ' ~ a.content_type ~ ' ' ~ a.object_organization ~ '/' ~ a.object_name -%}
+            {%- set found = (r.json | default({})).results | default([]) -%}
+            {%- if a.content_type not in controller_types and a.content_type not in gateway_types -%}
+              {%- set ns.skipped = ns.skipped + [{'assignment': label, 'reason': 'object type not supported'}] -%}
+            {%- elif not teams_assign_on_preexisting | bool and a.content_type in protect_types
+                     and (destination_state.objects[protect_types[a.content_type]] | default([])
+                          | select('search', '^' ~ ((a.object_organization if a.content_type != 'awx.executionenvironment' else '') | regex_escape) ~ '/(.*/)?' ~ (a.object_name | regex_escape) ~ '$')
+                          | list | length > 0) -%}
+              {%- set ns.skipped = ns.skipped + [{'assignment': label, 'reason': 'object existed on B before the migration, not changed (teams_assign_on_preexisting=true applies it)'}] -%}
+            {%- elif a.role_definition in kept -%}
+              {%- set ns.skipped = ns.skipped + [{'assignment': label, 'reason': 'custom role exists on B with other permissions, not changed'}] -%}
+            {%- elif found | length != 1 -%}
+              {%- set ns.skipped = ns.skipped + [{'assignment': label, 'reason': ('object not on B' if found | length == 0 else 'object name is ambiguous on B')}] -%}
+            {%- elif a.content_type in gateway_types or teams_assign_api == 'gateway' -%}
+              {%- set ns.gateway = ns.gateway + [{'label': label, 'role_definition': a.role_definition,
+                    'team': team_ids[a.team_organization ~ '/' ~ a.team].gateway, 'object_id': found[0].id}] -%}
+            {%- else -%}
+              {%- set ns.controller = ns.controller + [{'label': label, 'role_definition': a.role_definition,
+                    'team': team_ids[a.team_organization ~ '/' ~ a.team].controller, 'object_id': found[0].id}] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'controller': ns.controller, 'gateway': ns.gateway, 'skipped': ns.skipped} }}
+
+    - name: Give the teams their roles on controller objects
+      ansible.controller.role_team_assignment:
+        role_definition: "{{ item.role_definition }}"
+        team: "{{ item.team }}"
+        object_id: "{{ item.object_id }}"
+        state: present
+      loop: "{{ assignment_plan.controller }}"
+      loop_control:
+        label: "{{ item.label }}"
+
+    - name: Give the teams their organization and team roles on B's gateway
+      ansible.platform.role_team_assignment:
+        role_definition: "{{ item.role_definition }}"
+        team: "{{ item.team | string }}"
+        object_id: "{{ item.object_id }}"
+        state: present
+      loop: "{{ assignment_plan.gateway }}"
+      loop_control:
+        label: "{{ item.label }}"
+
+    - name: Save teams-report.json
+      ansible.builtin.copy:
+        content: >-
+          {{ {'teams_created': team_plan.create, 'teams_skipped': team_plan.skipped,
+              'custom_roles_existing_on_b': roles_kept,
+              'assignments_applied': (assignment_plan.controller + assignment_plan.gateway) | map(attribute='label') | list,
+              'assignments_skipped': assignment_plan.skipped} | to_nice_json }}
+        dest: "{{ teams_report_file }}"
+        mode: '0600'
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: >-
+          Teams created: {{ team_plan.create | length }}, skipped: {{ team_plan.skipped | length }}.
+          Role assignments applied: {{ (assignment_plan.controller + assignment_plan.gateway) | length }},
+          skipped: {{ assignment_plan.skipped | length }}. Details in {{ teams_report_file }}.

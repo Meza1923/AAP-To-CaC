@@ -1,0 +1,145 @@
+---
+# Attaches the labels awxkit leaves off. ansible.controller.import creates a label through the object's
+# label list, which creates it and attaches it. But when the label already exists on B (the same name
+# in the same organization), awxkit only updates the label and never attaches it. So a label shared by
+# several objects ends up on the first one only, and a label left on B by an earlier run is attached to
+# nothing (seen in the lab). This compares each imported job template, workflow and inventory with A's
+# labels in the export, and attaches the missing ones by ID. It never removes a label.
+- name: Read the labelled objects of the export
+  ansible.builtin.set_fact:
+    labels_assets: >-
+      {%- set ns = namespace(items={}) -%}
+      {%- for t in ['job_templates', 'workflow_job_templates', 'inventory'] if t in import_order -%}
+        {%- set ns.items = ns.items | combine({t: (lookup('ansible.builtin.file', import_dir ~ '/' ~ t ~ '.json') | from_json)[t]}) -%}
+      {%- endfor -%}
+      {{ ns.items }}
+  no_log: "{{ hide_output }}"
+
+# The key is organization/name, as in object_keys.yml (a job template's organization comes from its project).
+- name: List the labels each imported object has on A
+  ansible.builtin.set_fact:
+    labels_wanted: >-
+      {%- set ns = namespace(items=[]) -%}
+      {%- for t, objs in labels_assets.items() -%}
+        {%- for o in objs -%}
+          {%- set org = ((o.organization | default(none)) or {}).name | default('')
+                        or ((o.project | default(none) or {}).organization | default(none) or {}).name | default('') -%}
+          {%- set key = org ~ '/' ~ o.name -%}
+          {%- set labels = (o.related | default({})).labels | default([]) -%}
+          {%- if labels and key in (import_kept_keys | default({}))[t] | default([]) -%}
+            {%- set ns.items = ns.items + [{'type': t, 'endpoint': 'inventories' if t == 'inventory' else t,
+                  'name': o.name, 'organization': org,
+                  'labels': labels | map(attribute='name')
+                            | zip(labels | map(attribute='organization') | map('default', {}) | map(attribute='name', default=''))
+                            | map('list') | list}] -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ ns.items }}
+
+- name: Attach the missing labels
+  when: labels_wanted | length > 0
+  block:
+    - name: Find each labelled object on B (read-only)
+      ansible.builtin.uri:
+        url: >-
+          {{ destination_host }}{{ destination_api_prefix }}v2/{{ item.endpoint }}/?name={{ item.name | urlencode }}&organization__name={{ item.organization | urlencode }}
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ labels_wanted }}"
+      loop_control:
+        label: "{{ item.endpoint }} {{ item.organization }}/{{ item.name }}"
+      register: labels_objects
+
+    - name: Read the labels each object has on B (read-only)
+      ansible.builtin.uri:
+        url: "{{ destination_host }}{{ destination_api_prefix }}v2/{{ item.item.endpoint }}/{{ item.json.results[0].id }}/labels/?page_size=200"
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ labels_objects.results | selectattr('json.count', 'equalto', 1) | list }}"
+      loop_control:
+        label: "{{ item.item.endpoint }} {{ item.item.organization }}/{{ item.item.name }}"
+      register: labels_current
+
+    - name: Read B's labels and organizations (read-only)
+      ansible.builtin.uri:
+        url: "{{ destination_host }}{{ destination_api_prefix }}v2/{{ item }}"
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop:
+        - labels/?page_size=200&order_by=id
+        - organizations/?page_size=200
+      register: labels_catalog
+
+    - name: Read the remaining pages of B's labels (read-only)
+      ansible.builtin.uri:
+        url: "{{ destination_host }}{{ destination_api_prefix }}v2/labels/?page_size=200&order_by=id&page={{ item }}"
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ range(2, ((labels_catalog.results[0].json.count / 200) | round(0, 'ceil') | int) + 1) | list }}"
+      register: labels_more
+
+    - name: Decide which labels to attach
+      ansible.builtin.set_fact:
+        labels_to_attach: >-
+          {%- set orgs = dict(labels_catalog.results[1].json.results | map(attribute='name')
+                              | zip(labels_catalog.results[1].json.results | map(attribute='id'))) -%}
+          {%- set all_labels = labels_catalog.results[0].json.results
+                               + (labels_more.results | default([]) | map(attribute='json.results') | flatten(levels=1) | list) -%}
+          {%- set ids = namespace(map={}) -%}
+          {%- for l in all_labels -%}
+            {%- set ids.map = ids.map | combine({(l.summary_fields.organization | default({})).name | default('') ~ '/' ~ l.name: l.id}) -%}
+          {%- endfor -%}
+          {%- set ns = namespace(items=[]) -%}
+          {%- for r in labels_current.results -%}
+            {%- set have = r.json.results | map(attribute='id') | list -%}
+            {%- for name, org in r.item.item.labels -%}
+              {%- set lid = ids.map.get(org ~ '/' ~ name) -%}
+              {%- if lid is none -%}
+                {#- Not on B at all: posting the name and organization creates and attaches it. -#}
+                {%- if org in orgs -%}
+                  {%- set ns.items = ns.items + [{'url': r.item.item.endpoint ~ '/' ~ r.item.json.results[0].id ~ '/labels/',
+                        'body': {'name': name, 'organization': orgs[org]}, 'what': r.item.item.name ~ ': ' ~ org ~ '/' ~ name}] -%}
+                {%- endif -%}
+              {%- elif lid not in have -%}
+                {%- set ns.items = ns.items + [{'url': r.item.item.endpoint ~ '/' ~ r.item.json.results[0].id ~ '/labels/',
+                      'body': {'id': lid}, 'what': r.item.item.name ~ ': ' ~ org ~ '/' ~ name}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ ns.items }}
+
+    - name: Attach the missing labels on B
+      ansible.builtin.uri:
+        url: "{{ destination_host }}{{ destination_api_prefix }}v2/{{ item.url }}"
+        method: POST
+        body: "{{ item.body }}"
+        body_format: json
+        status_code: [200, 201, 204]
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ labels_to_attach }}"
+      loop_control:
+        label: "{{ item.what }}"
+      register: labels_attached
+      ignore_errors: true
+
+    - name: Record the labels that could not be attached
+      ansible.builtin.set_fact:
+        import_failures: >-
+          {{ import_failures | default([]) + [{'pass': 'restore', 'type': 'labels',
+             'errors': labels_attached.results | select('failed') | map(attribute='item.what')
+                       | zip(labels_attached.results | select('failed') | map(attribute='status', default=''))
+                       | map('join', ': HTTP ') | list}] }}
+      when: labels_attached.results | default([]) | select('failed') | list | length > 0
+
+    - name: Show how many labels were attached
+      ansible.builtin.debug:
+        msg: >-
+          Labels: {{ labels_wanted | length }} labelled objects checked,
+          {{ labels_to_attach | length }} labels attached that the import had left off.

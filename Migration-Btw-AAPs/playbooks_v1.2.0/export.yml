@@ -1,0 +1,143 @@
+---
+# Run on A's bastion:
+#   ansible-playbook -i localhost, export.yml --ask-vault-pass
+- name: Export controller objects from A to separate JSON files
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    # Override with -e source_vault_file=/secure/source_vault.yml to keep secrets outside this directory.
+    - "{{ source_vault_file | default('vars/source_vault.yml') }}"
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    # A's gateway origin, without an /api path.
+    source_host: https://aap-old.example.internal
+    # Secret: defined in the vault file vars/source_vault.yml.
+    source_token: "{{ vault_source_token }}"
+    source_api_prefix: /api/controller/
+    source_validate_certs: true
+    # Where A's controller runs, used only when phase_two_enabled is true:
+    #   containerized: SSH to A's all-in-one host, then podman exec (source_ssh_*, source_podman_container)
+    #   openshift:     oc exec from this bastion into A's controller task pod (source_oc_*)
+    source_platform: containerized
+    # containerized only: this bastion SSHes to A's all-in-one host with its own SSH key or agent.
+    source_ssh_host: aap-old.example.internal
+    # The account that installed AAP (it owns the rootless Podman containers).
+    source_ssh_user: aap
+    source_podman_container: automation-controller-task
+    # openshift only: uses the bastion's current oc login (or KUBECONFIG).
+    source_oc_namespace: aap
+    source_oc_deployment: aap-controller-task
+    source_oc_container: aap-controller-task
+    # true decrypts credential secrets on A and saves credentials.json encrypted with ansible-vault.
+    phase_two_enabled: false
+    # Vault password file used to encrypt credentials.json (phase two). Use the same file as
+    # --vault-password-file, so import.yml can read it.
+    migration_vault_password_file: "{{ lookup('ansible.builtin.env', 'ANSIBLE_VAULT_PASSWORD_FILE') }}"
+    export_dir: "{{ playbook_dir }}/artifacts"
+    # true skips the export of the resource types and reuses the JSON files already in export_dir
+    # (from an earlier run into the same directory). The other steps still run: phase two
+    # (if enabled), team roles, extras and the manifest. Use it to repeat only those steps, for
+    # example after phase two failed. A's changes since that export are not picked up.
+    ignore: false
+    # true shows module output. It can print variables, so use it only for troubleshooting.
+    migration_debug: false
+    hide_output: "{{ not (migration_debug | bool) }}"
+    export_resources:
+      - organizations
+      - teams
+      - credential_types
+      - credentials
+      - execution_environments
+      - notification_templates
+      - projects
+      - inventory
+      - inventory_sources
+      - job_templates
+      - workflow_job_templates
+      - schedules
+  module_defaults:
+    ansible.controller.export:
+      controller_host: "{{ source_host }}"
+      controller_oauthtoken: "{{ source_token }}"
+      validate_certs: "{{ source_validate_certs | bool }}"
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: "{{ source_api_prefix }}"
+    AWXKIT_API_BASE_PATH: "{{ source_api_prefix }}"
+  tasks:
+    - name: Check the bastion and source settings
+      ansible.builtin.include_tasks: tasks/preflight.yml
+      vars:
+        preflight_side: source (A)
+        preflight_host: "{{ source_host }}"
+        preflight_token: "{{ source_token }}"
+
+    - name: Create the export directory, readable only by this user
+      ansible.builtin.file:
+        path: "{{ export_dir }}"
+        state: directory
+        mode: '0700'
+
+    # Without a manifest, import refuses the directory, so an interrupted or
+    # failed export can never be imported by mistake.
+    - name: Remove any manifest from a previous export
+      ansible.builtin.file:
+        path: "{{ export_dir }}/manifest.json"
+        state: absent
+
+    - name: Export each resource type to its own JSON file (users excluded)
+      ansible.builtin.include_tasks: tasks/export_resource.yml
+      loop: "{{ export_resources }}"
+      loop_control:
+        loop_var: resource
+        label: "{{ resource }}"
+      when: not ignore | bool
+
+    - name: Look for the files of an earlier export (ignore=true)
+      ansible.builtin.stat:
+        path: "{{ export_dir }}/{{ item }}.json"
+      loop: "{{ export_resources }}"
+      register: earlier_export
+      when: ignore | bool
+
+    - name: Stop if ignore=true but the earlier export is incomplete
+      ansible.builtin.assert:
+        that: earlier_export.results | rejectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          ignore=true reuses the JSON files in {{ export_dir }}, but these are missing:
+          {{ earlier_export.results | rejectattr('stat.exists') | map(attribute='item') | list }}.
+          Use the export_dir of the earlier run, or run without ignore.
+        quiet: true
+      when: ignore | bool
+
+    - name: Fill secrets in credentials.json when phase two is enabled
+      ansible.builtin.include_tasks: tasks/decrypt_credentials.yml
+      when: phase_two_enabled | bool
+
+    - name: Export the teams' permissions and custom role definitions (read-only)
+      ansible.builtin.include_tasks: tasks/export_team_roles.yml
+      when: export_team_roles | default(true) | bool
+
+    - name: Export what ansible.controller.export leaves out and the import can restore (read-only)
+      ansible.builtin.include_tasks: tasks/export_extras.yml
+
+    - name: Write manifest.json to mark the export as complete
+      ansible.builtin.copy:
+        content: "{{ manifest | to_nice_json }}\n"
+        dest: "{{ export_dir }}/manifest.json"
+        mode: '0600'
+      vars:
+        manifest:
+          source_host: "{{ source_host }}"
+          created_utc: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+          secrets_decrypted: "{{ phase_two_enabled | bool }}"
+          team_roles_exported: "{{ export_team_roles | default(true) | bool }}"
+          extras_exported: true
+          files: "{{ export_resources | map('regex_replace', '$', '.json') | list }}"
+
+    - name: Show export location
+      ansible.builtin.debug:
+        msg: >-
+          Export complete in {{ export_dir }} (secrets decrypted: {{ phase_two_enabled | bool }}{{
+          ', resource files reused from the earlier export: ignore=true' if ignore | bool else '' }}).
+          Transfer the whole directory, including manifest.json, to B's bastion.

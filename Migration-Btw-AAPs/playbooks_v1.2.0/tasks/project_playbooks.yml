@@ -1,0 +1,119 @@
+---
+# Read-only. B accepts a new job template only if its playbook is in its project's playbook list on B,
+# and that list comes from B's own sync of the project's branch as it is today. A job template made on
+# A when the playbook still existed is refused ("Playbook not found for project") once its project has
+# synced on B. This waits for the sync of every project the selected job templates use, reads B's
+# playbook lists, and sets import_playbook_skips: job templates to leave out, with the reason.
+# import_flow.yml then decides job templates, workflows and schedules again, so whatever needs a
+# skipped job template is skipped too, with its own reason.
+# Not checked: projects with allow_override (B doesn't check their playbooks at creation either).
+- name: Read job_templates.json for the playbook check
+  ansible.builtin.set_fact:
+    playbook_check_assets: "{{ (lookup('ansible.builtin.file', import_dir ~ '/job_templates.json') | from_json).job_templates }}"
+  no_log: "{{ hide_output }}"
+
+- name: Compute the job template keys for the playbook check
+  ansible.builtin.include_tasks: object_keys.yml
+  vars:
+    keys_resource: job_templates
+    keys_objects: "{{ playbook_check_assets }}"
+
+- name: List the selected job templates and their projects
+  ansible.builtin.set_fact:
+    playbook_check: >-
+      {%- set ns = namespace(items=[]) -%}
+      {#- No filter on the loop: loop.index0 must stay aligned with object_keys. -#}
+      {%- for o in playbook_check_assets -%}
+        {%- set k = object_keys[loop.index0] -%}
+        {%- if o.project | default(none) and k.key in (import_kept_keys | default({})).job_templates | default([]) -%}
+          {%- set ns.items = ns.items + [{'key': k.key, 'playbook': o.playbook | default(''),
+                'project_name': o.project.name,
+                'project_org': ((o.project.organization | default(none)) or {}).name | default('')}] -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.items }}
+
+- name: List the projects to check
+  ansible.builtin.set_fact:
+    playbook_check_projects: >-
+      {{ playbook_check | map('dict2items') | map('selectattr', 'key', 'in', ['project_name', 'project_org'])
+         | map('items2dict') | unique | list }}
+
+# A new project's first sync starts when it is created. Each project is polled until its status is
+# final; one that is still syncing after import_project_sync_timeout seconds is reported as such.
+- name: Wait for the sync of each project on B (read-only)
+  ansible.builtin.uri:
+    url: >-
+      {{ destination_host }}{{ destination_api_prefix }}v2/projects/?name={{ item.project_name | urlencode }}&organization__name={{ item.project_org | urlencode }}
+    headers:
+      Authorization: "Bearer {{ destination_token }}"
+    validate_certs: "{{ destination_validate_certs | bool }}"
+  loop: "{{ playbook_check_projects }}"
+  loop_control:
+    label: "{{ item.project_org }}/{{ item.project_name }}"
+  register: playbook_check_status
+  until: >-
+    playbook_check_status.json is defined and (playbook_check_status.json.count == 0 or
+    (playbook_check_status.json.results[0].status not in ['new', 'pending', 'waiting', 'running']
+     and not playbook_check_status.json.results[0].related.current_update | default(false)))
+  retries: "{{ ((import_project_sync_timeout | default(600) | int) / 10) | round(0, 'ceil') | int }}"
+  delay: 10
+  # A project still syncing at the timeout is reported, not fatal.
+  failed_when: playbook_check_status.status | default(0) != 200
+  no_log: "{{ hide_output }}"
+
+- name: Read B's playbook list of each synced project (read-only)
+  ansible.builtin.uri:
+    url: "{{ destination_host }}{{ destination_api_prefix }}v2/projects/{{ item.json.results[0].id }}/playbooks/"
+    headers:
+      Authorization: "Bearer {{ destination_token }}"
+    validate_certs: "{{ destination_validate_certs | bool }}"
+  loop: >-
+    {{ playbook_check_status.results | selectattr('json.count', 'equalto', 1)
+       | selectattr('json.results.0.status', 'in', ['successful', 'ok'])
+       | rejectattr('json.results.0.allow_override') | list }}
+  loop_control:
+    label: "{{ item.item.project_org }}/{{ item.item.project_name }}"
+  register: playbook_check_lists
+  no_log: "{{ hide_output }}"
+
+- name: Decide which job templates B cannot hold because of their playbook
+  ansible.builtin.set_fact:
+    import_playbook_skips:
+      job_templates: >-
+        {%- set state = namespace(map={}) -%}
+        {%- for r in playbook_check_status.results -%}
+          {%- set pk = r.item.project_org ~ '/' ~ r.item.project_name -%}
+          {%- if r.json.count | default(0) == 1 -%}
+            {%- set p = r.json.results[0] -%}
+            {%- set state.map = state.map | combine({pk: {'status': p.status, 'branch': p.scm_branch | default(''),
+                  'override': p.allow_override | default(false), 'syncing': p.status in ['new', 'pending', 'waiting', 'running']}}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set lists = namespace(map={}) -%}
+        {%- for r in playbook_check_lists.results | default([]) -%}
+          {%- set lists.map = lists.map | combine({r.item.item.project_org ~ '/' ~ r.item.item.project_name: r.json}) -%}
+        {%- endfor -%}
+        {%- set ns = namespace(map={}) -%}
+        {%- for j in playbook_check -%}
+          {%- set pk = j.project_org ~ '/' ~ j.project_name -%}
+          {%- set p = state.map.get(pk) -%}
+          {%- if p is none or p.override -%}
+          {%- elif p.syncing -%}
+            {%- set ns.map = ns.map | combine({j.key: 'project ' ~ pk ~ ' was still syncing on B after ' ~ import_project_sync_timeout | default(600)
+                  ~ ' s; run the import again when its sync has finished'}) -%}
+          {%- elif p.status not in ['successful', 'ok'] -%}
+            {%- set ns.map = ns.map | combine({j.key: 'project ' ~ pk ~ ' did not sync on B (status ' ~ p.status
+                  ~ '); fix its sync on B (SCM access, credential), then run the import again'}) -%}
+          {%- elif j.playbook not in lists.map.get(pk, []) -%}
+            {%- set ns.map = ns.map | combine({j.key: 'playbook ' ~ j.playbook ~ ' is not in project ' ~ pk ~ ' on B (branch '
+                  ~ (p.branch or 'default') ~ '); restore it in the repository, or change or remove the job template on A'}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.map }}
+
+- name: Show the result of the playbook check
+  ansible.builtin.debug:
+    msg: >-
+      Playbook check: {{ playbook_check | length }} job templates in {{ playbook_check_projects | length }} projects,
+      {{ import_playbook_skips.job_templates | length }} left out (reasons in the report).

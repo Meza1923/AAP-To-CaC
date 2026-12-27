@@ -1,0 +1,5 @@
+---
+# Template for vars/source_vault.yml (A's bastion). Create the real file encrypted:
+#   ansible-vault create vars/source_vault.yml
+# and put this inside it:
+vault_source_token: "<administrator API token for A>"

@@ -1,0 +1,173 @@
+---
+# Read-only. Teams' permissions are not in ansible.controller.export (awxkit skips the deprecated
+# /teams/<id>/roles/ endpoint, and custom role definitions are not exported at all). This reads
+# them from A's API and writes team-roles.json with names only, so teams.yml can rebuild them on B.
+# Roles on controller objects come from the controller API. Roles on organizations and teams come
+# from the gateway API: the gateway owns some of them (Organization Member, Team Member, ...), and
+# the controller doesn't list those.
+#   custom_role_definitions: name, description, content_type, permissions
+#   assignments: team, team_organization, role_definition, managed, content_type,
+#                object_name, object_organization
+# Lists longer than one page (the API returns at most 200 entries per page) are read page by page:
+# page 1 gives the count, the remaining pages are read next and joined into the same list, so the
+# tasks below always see every entry. Sorted by id, so the pages don't overlap.
+- name: Read A's custom role definitions, team role assignments and teams (page 1)
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ source_api_prefix }}v2/{{ item }}&order_by=id&page_size={{ team_roles_page_size | default(200) }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop:
+    - role_definitions/?managed=false
+    - role_team_assignments/?
+    - teams/?
+  register: team_role_reads
+  no_log: "{{ hide_output }}"
+
+- name: Read the remaining pages of A's controller lists
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ source_api_prefix }}v2/{{ item.0 }}&order_by=id&page_size={{ team_roles_page_size | default(200) }}&page={{ item.1 }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop: &more_pages >-
+    {%- set ns = namespace(pages=[]) -%}
+    {%- for r in first_pages.results if r.json.results | length > 0 -%}
+      {%- for p in range(2, ((r.json.count / (r.json.results | length)) | round(0, 'ceil') | int) + 1) -%}
+        {%- set ns.pages = ns.pages + [[r.item, p]] -%}
+      {%- endfor -%}
+    {%- endfor -%}
+    {{ ns.pages }}
+  vars:
+    first_pages: "{{ team_role_reads }}"
+  register: team_role_more
+  no_log: "{{ hide_output }}"
+
+- name: Join the pages of A's controller lists
+  ansible.builtin.set_fact:
+    team_role_reads: &join_pages
+      results: >-
+        {%- set ns = namespace(out=[]) -%}
+        {%- for r in first_pages.results -%}
+          {%- set rest = more_pages.results | default([]) | selectattr('item.0', 'equalto', r.item)
+                         | map(attribute='json.results') | flatten(levels=1) | list -%}
+          {%- set ns.out = ns.out + [{'item': r.item, 'json': {'count': r.json.count, 'results': r.json.results + rest}}] -%}
+        {%- endfor -%}
+        {{ ns.out }}
+  vars:
+    first_pages: "{{ team_role_reads }}"
+    more_pages: "{{ team_role_more }}"
+  no_log: "{{ hide_output }}"
+
+- name: Stop if a list was not read completely
+  ansible.builtin.assert:
+    that: item.json.count == item.json.results | map(attribute='id') | unique | list | length
+    fail_msg: "{{ item.item }} has {{ item.json.count }} entries, but {{ item.json.results | length }} were read. Run the export again."
+    quiet: true
+  loop: "{{ team_role_reads.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Read A's gateway team role assignments, organizations and teams (page 1)
+  ansible.builtin.uri:
+    url: "{{ source_host }}/api/gateway/v1/{{ item }}&order_by=id&page_size={{ team_roles_page_size | default(200) }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop:
+    - role_team_assignments/?
+    - organizations/?
+    - teams/?
+  register: gateway_role_reads
+  no_log: "{{ hide_output }}"
+
+- name: Read the remaining pages of A's gateway lists
+  ansible.builtin.uri:
+    url: "{{ source_host }}/api/gateway/v1/{{ item.0 }}&order_by=id&page_size={{ team_roles_page_size | default(200) }}&page={{ item.1 }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop: *more_pages
+  vars:
+    first_pages: "{{ gateway_role_reads }}"
+  register: gateway_role_more
+  no_log: "{{ hide_output }}"
+
+- name: Join the pages of A's gateway lists
+  ansible.builtin.set_fact:
+    gateway_role_reads: *join_pages
+  vars:
+    first_pages: "{{ gateway_role_reads }}"
+    more_pages: "{{ gateway_role_more }}"
+  no_log: "{{ hide_output }}"
+
+- name: Stop if a gateway list was not read completely
+  ansible.builtin.assert:
+    that: item.json.count == item.json.results | map(attribute='id') | unique | list | length
+    fail_msg: "{{ item.item }} has {{ item.json.count }} entries, but {{ item.json.results | length }} were read. Run the export again."
+    quiet: true
+  loop: "{{ gateway_role_reads.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# Each assignment names its object only by ID, so read each object once for its name and organization.
+- name: Read the objects that teams have roles on
+  ansible.builtin.uri:
+    url: "{{ source_host }}{{ item }}"
+    headers:
+      Authorization: "Bearer {{ source_token }}"
+    validate_certs: "{{ source_validate_certs | bool }}"
+  loop: >-
+    {{ team_role_reads.results[1].json.results
+       | rejectattr('content_type', 'match', 'shared\\.')
+       | map(attribute='related') | map(attribute='content_object', default='') | select | unique | list }}
+  register: team_role_objects
+  no_log: "{{ hide_output }}"
+
+- name: Write team-roles.json
+  ansible.builtin.copy:
+    content: "{{ team_roles | to_nice_json }}\n"
+    dest: "{{ export_dir }}/team-roles.json"
+    mode: '0600'
+  vars:
+    team_org: >-
+      {{ dict(team_role_reads.results[2].json.results | map(attribute='id')
+              | zip(team_role_reads.results[2].json.results | map(attribute='summary_fields.organization.name'))) }}
+    objects: >-
+      {{ dict(team_role_objects.results | map(attribute='item')
+              | zip(team_role_objects.results | map(attribute='json'))) }}
+    team_roles:
+      custom_role_definitions: >-
+        {{ team_role_reads.results[0].json.results
+           | map('dict2items') | map('selectattr', 'key', 'in', ['name', 'description', 'content_type', 'permissions'])
+           | map('items2dict') | list }}
+      assignments: >-
+        {%- set ns = namespace(items=[]) -%}
+        {%- set gw_orgs = dict(gateway_role_reads.results[1].json.results | map(attribute='id')
+                               | zip(gateway_role_reads.results[1].json.results | map(attribute='name'))) -%}
+        {%- set gw_teams = dict(gateway_role_reads.results[2].json.results | map(attribute='id')
+                                | zip(gateway_role_reads.results[2].json.results)) -%}
+        {%- for a in gateway_role_reads.results[0].json.results if a.content_type.startswith('shared.') -%}
+          {%- set t = gw_teams.get(a.team, {}) -%}
+          {%- set o = gw_teams.get(a.object_id | int, {}) if a.content_type == 'shared.team' else {} -%}
+          {%- set ns.items = ns.items + [{
+                'team': a.summary_fields.team.name,
+                'team_organization': gw_orgs.get(t.organization, ''),
+                'role_definition': a.summary_fields.role_definition.name,
+                'managed': a.summary_fields.role_definition.managed | default(true),
+                'content_type': a.content_type,
+                'object_name': o.name if a.content_type == 'shared.team' else gw_orgs.get(a.object_id | int, ''),
+                'object_organization': gw_orgs.get(o.organization, '') if a.content_type == 'shared.team' else ''}] -%}
+        {%- endfor -%}
+        {%- for a in team_role_reads.results[1].json.results if not a.content_type.startswith('shared.') -%}
+          {%- set obj = objects.get(a.related.content_object | default(''), {}) -%}
+          {%- set ns.items = ns.items + [{
+                'team': a.summary_fields.team.name,
+                'team_organization': team_org.get(a.team, ''),
+                'role_definition': a.summary_fields.role_definition.name,
+                'managed': a.summary_fields.role_definition.managed | default(true),
+                'content_type': a.content_type,
+                'object_name': obj.name | default(obj.username | default('')),
+                'object_organization': ((obj.summary_fields | default({})).organization | default({})).name | default('')}] -%}
+        {%- endfor -%}
+        {{ ns.items }}

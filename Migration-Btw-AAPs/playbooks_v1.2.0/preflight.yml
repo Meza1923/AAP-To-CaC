@@ -1,0 +1,173 @@
+---
+# Read-only checks before a migration. Nothing is written to A or B.
+#   ansible-playbook -i localhost, preflight.yml --vault-password-file <file> -e @<config.yml>
+# Checks: runtime (ansible-core, collections, awxkit), and for A and B: reachability and TLS,
+# gateway and controller versions, that the token belongs to a superuser, and that every API
+# endpoint the export/import uses answers OPTIONS with POST allowed and no deprecation warning
+# (otherwise ansible.controller.import fails with "argument of type 'NoneType' is not iterable").
+# With phase_two_enabled=true it also checks that A's controller container can be reached.
+- name: Check the bastion, A and B before migrating
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ source_vault_file | default('vars/source_vault.yml') }}"
+    - "{{ destination_vault_file | default('vars/destination_vault.yml') }}"
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    source_host: https://aap-old.example.internal
+    source_token: "{{ vault_source_token }}"
+    source_api_prefix: /api/controller/
+    source_validate_certs: true
+    destination_host: https://aap.example.internal
+    destination_token: "{{ vault_destination_token }}"
+    destination_api_prefix: /api/controller/
+    destination_validate_certs: true
+    phase_two_enabled: false
+    source_platform: containerized
+    source_ssh_host: aap-old.example.internal
+    source_ssh_user: aap
+    source_podman_container: automation-controller-task
+    source_oc_namespace: aap
+    source_oc_deployment: aap-controller-task
+    source_oc_container: aap-controller-task
+    endpoints: [credential_types, credentials, execution_environments, notification_templates, projects,
+                inventories, inventory_sources, job_templates, workflow_job_templates, schedules,
+                role_definitions, role_team_assignments]
+    sides:
+      - {name: "source (A)", host: "{{ source_host }}", token: "{{ source_token }}",
+         prefix: "{{ source_api_prefix }}", verify: "{{ source_validate_certs | bool }}", writes: false}
+      - {name: "destination (B)", host: "{{ destination_host }}", token: "{{ destination_token }}",
+         prefix: "{{ destination_api_prefix }}", verify: "{{ destination_validate_certs | bool }}", writes: true}
+  tasks:
+    - name: "Runtime: ansible-core 2.16 or later"
+      ansible.builtin.assert:
+        that: ansible_version.full is version('2.16.0', '>=')
+        fail_msg: "ansible-core {{ ansible_version.full }} is too old (ansible.platform needs 2.16+)."
+        success_msg: "ansible-core {{ ansible_version.full }}"
+
+    - name: "Runtime: installed collections"
+      ansible.builtin.command: ansible-galaxy collection list --format json
+      register: galaxy_list
+      changed_when: false
+
+    - name: "Runtime: ansible.controller 4.8 and ansible.platform 2.7"
+      ansible.builtin.assert:
+        that:
+          - controller_version is version('4.8.0', '>=')
+          - platform_version is version('2.7.0', '>=')
+        fail_msg: "Found ansible.controller {{ controller_version }}, ansible.platform {{ platform_version }}."
+        success_msg: "ansible.controller {{ controller_version }}, ansible.platform {{ platform_version }}"
+      vars:
+        found: "{{ galaxy_list.stdout | from_json | dict2items | map(attribute='value') | combine }}"
+        controller_version: "{{ (found['ansible.controller'] | default({'version': '0'})).version }}"
+        platform_version: "{{ (found['ansible.platform'] | default({'version': '0'})).version }}"
+
+    - name: "Runtime: awxkit (for ansible.controller export/import)"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import importlib.metadata as m
+            from awxkit.api.pages.api import EXPORTABLE_RESOURCES as R
+            print(m.version("awxkit"), "applications" in R)
+      register: awxkit_check
+      changed_when: false
+      failed_when: awxkit_check.rc != 0 or awxkit_check.stdout.split()[1] == 'True'
+
+    - name: Read each side's versions and token user
+      ansible.builtin.uri:
+        url: "{{ item.0.host }}{{ (item.0.prefix ~ 'v2/ping/') if item.1 == 'controller-ping' else item.1 }}"
+        headers:
+          Authorization: "Bearer {{ item.0.token }}"
+        validate_certs: "{{ item.0.verify }}"
+      loop: "{{ sides | product(['/api/gateway/v1/ping/', '/api/gateway/v1/me/', 'controller-ping']) | list }}"
+      loop_control:
+        label: "{{ item.0.name }} {{ item.1 }}"
+      register: side_reads
+      no_log: true
+
+    - name: Report each side
+      ansible.builtin.debug:
+        msg: >-
+          {{ s.name }}: gateway {{ gw.json.version | default('?') }}, controller {{ ctl.json.version | default('?') }},
+          token user {{ me.json.results[0].username | default('?') }} (superuser: {{ me.json.results[0].is_superuser | default(false) }})
+      vars:
+        s: "{{ sides[idx] }}"
+        gw: "{{ side_reads.results | selectattr('item.0.name', 'equalto', s.name) | selectattr('item.1', 'search', 'gateway/v1/ping') | first }}"
+        me: "{{ side_reads.results | selectattr('item.0.name', 'equalto', s.name) | selectattr('item.1', 'search', '/me/') | first }}"
+        ctl: "{{ side_reads.results | selectattr('item.0.name', 'equalto', s.name) | selectattr('item.1', 'equalto', 'controller-ping') | first }}"
+      loop: "{{ range(sides | length) | list }}"
+      loop_control:
+        loop_var: idx
+        label: "{{ sides[idx].name }}"
+
+    - name: Require superuser tokens on both sides
+      ansible.builtin.assert:
+        that: me_results | map(attribute='json.results.0.is_superuser') | select | list | length == sides | length
+        fail_msg: "Both tokens must belong to a superuser (export needs to see everything, import needs to create it)."
+        quiet: true
+      vars:
+        me_results: "{{ side_reads.results | selectattr('item.1', 'search', '/me/') | list }}"
+
+    - name: Ask each endpoint what may be created there (OPTIONS)
+      ansible.builtin.uri:
+        url: "{{ item.0.host }}{{ item.0.prefix }}v2/{{ item.1 }}/"
+        method: OPTIONS
+        headers:
+          Authorization: "Bearer {{ item.0.token }}"
+        validate_certs: "{{ item.0.verify }}"
+        status_code: [200, 401, 403, 404, 405]
+      loop: "{{ sides | product(endpoints) | list }}"
+      loop_control:
+        label: "{{ item.0.name }} {{ item.1 }}"
+      register: options_reads
+      no_log: true
+
+    - name: Require OPTIONS with POST and no deprecation warning on B's endpoints
+      ansible.builtin.assert:
+        that: bad | length == 0
+        fail_msg: >-
+          These endpoints would make ansible.controller.import fail ("NoneType is not iterable"):
+          {{ bad }}. Check the token, the proxy (no_proxy) and the URL.
+        success_msg: "All {{ endpoints | length }} endpoints on B answer OPTIONS with POST allowed."
+      vars:
+        bad: >-
+          {%- set ns = namespace(items=[]) -%}
+          {%- for r in options_reads.results if r.item.0.writes -%}
+            {%- set problem = '' -%}
+            {%- if r.status != 200 -%}{%- set problem = 'HTTP ' ~ r.status -%}
+            {%- elif 'POST' not in ((r.json | default({})).actions | default({})) -%}{%- set problem = 'no POST in actions' -%}
+            {%- elif 'deprecated' in (r.warning | default('')) -%}{%- set problem = 'deprecated: ' ~ r.warning -%}
+            {%- endif -%}
+            {%- if problem -%}{%- set ns.items = ns.items + [r.item.1 ~ ': ' ~ problem] -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.items }}
+
+    - name: Require read access on A's endpoints
+      ansible.builtin.assert:
+        that: bad | length == 0
+        fail_msg: "A refuses these endpoints: {{ bad }}"
+        success_msg: "A answers all {{ endpoints | length }} endpoints."
+      vars:
+        bad: "{{ options_reads.results | rejectattr('item.0.writes') | rejectattr('status', 'equalto', 200) | map(attribute='item.1') | list }}"
+
+    - name: "Phase two: reach A's controller container"
+      when: phase_two_enabled | bool
+      delegate_to: "{{ source_ssh_host if source_platform == 'containerized' else 'localhost' }}"
+      vars:
+        ansible_connection: "{{ 'ssh' if source_platform == 'containerized' else 'local' }}"
+        ansible_user: "{{ source_ssh_user }}"
+        ansible_python_interpreter: "{{ 'auto_silent' if source_platform == 'containerized' else ansible_playbook_python }}"
+      ansible.builtin.command:
+        argv: >-
+          {{ ['podman', 'container', 'exists', source_podman_container] if source_platform == 'containerized'
+             else ['oc', 'exec', '-n', source_oc_namespace, 'deploy/' ~ source_oc_deployment, '-c', source_oc_container, '--', 'awx-manage', 'version'] }}
+      changed_when: false
+
+    - name: Preflight passed
+      ansible.builtin.debug:
+        msg: >-
+          Preflight passed. Next: export.yml on A's side, then import.yml and teams.yml on B's side.
+          TLS verification: A {{ 'on' if source_validate_certs | bool else 'OFF' }}, B {{ 'on' if destination_validate_certs | bool else 'OFF' }}.

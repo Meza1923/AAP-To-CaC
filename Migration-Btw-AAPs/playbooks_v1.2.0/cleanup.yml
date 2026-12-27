@@ -1,0 +1,226 @@
+---
+# Removes ONLY the objects a migration test created on B, as listed in a cleanup plan:
+#   python3 scripts/aap_snapshot.py cleanup-plan --baseline BEFORE.json --after AFTER.json \
+#       --source SOURCE.json --out cleanup-plan.json
+# The plan holds objects that are new on B since the baseline AND present in the source export.
+# Objects that existed on B before the migration (import_protect_file) are refused even if listed.
+#   ansible-playbook -i localhost, cleanup.yml -e cleanup_plan_file=cleanup-plan.json \
+#       -e import_dir=<the import directory> --vault-password-file <file>
+- name: Remove the objects a migration test created on B
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ destination_vault_file | default('vars/destination_vault.yml') }}"
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    destination_host: https://aap.example.internal
+    destination_token: "{{ vault_destination_token }}"
+    destination_api_prefix: /api/controller/
+    destination_validate_certs: true
+    import_dir: "{{ playbook_dir }}/artifacts"
+    import_protect_file: "{{ import_dir }}/destination-preexisting.json"
+    cleanup_plan_file: ""
+    cleanup_plan: "{{ lookup('ansible.builtin.file', cleanup_plan_file) | from_json }}"
+    protected: "{{ (lookup('ansible.builtin.file', import_protect_file) | from_json).objects }}"
+    # snapshot type -> type name in the protection record
+    protect_type: {inventories: inventory}
+  module_defaults:
+    ansible.controller.schedule: &destination_controller
+      controller_host: "{{ destination_host }}"
+      controller_oauthtoken: "{{ destination_token }}"
+      validate_certs: "{{ destination_validate_certs | bool }}"
+    ansible.controller.workflow_job_template: *destination_controller
+    ansible.controller.job_template: *destination_controller
+    ansible.controller.inventory_source: *destination_controller
+    ansible.controller.inventory: *destination_controller
+    ansible.controller.project: *destination_controller
+    ansible.controller.notification_template: *destination_controller
+    ansible.controller.execution_environment: *destination_controller
+    ansible.controller.credential: *destination_controller
+    ansible.controller.credential_type: *destination_controller
+    ansible.controller.role_definition: *destination_controller
+    ansible.platform.team:
+      aap_hostname: "{{ destination_host }}"
+      aap_token: "{{ destination_token }}"
+      aap_validate_certs: "{{ destination_validate_certs | bool }}"
+  environment:
+    CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: "{{ destination_api_prefix }}"
+  tasks:
+    - name: Require a cleanup plan
+      ansible.builtin.assert:
+        that:
+          - cleanup_plan_file | length > 0
+          - cleanup_plan_file is file
+          - import_protect_file is file
+        fail_msg: Pass -e cleanup_plan_file=<plan from aap_snapshot.py cleanup-plan> and the import_dir of the test.
+        quiet: true
+
+    - name: Stop if the plan lists objects that B had before the migration
+      ansible.builtin.assert:
+        that: clash | length == 0
+        fail_msg: "Refusing to delete pre-existing objects: {{ clash }}"
+        quiet: true
+      vars:
+        clash: >-
+          {%- set ns = namespace(items=[]) -%}
+          {%- for kind, items in cleanup_plan.delete.items() -%}
+            {%- set existing = protected[protect_type.get(kind, kind)] | default([]) -%}
+            {%- for i in items -%}
+              {%- set org = i.organization | default('', true) -%}
+              {%- set key = org ~ '/' ~ i.name -%}
+              {%- if kind == 'credentials' -%}{%- set key = org ~ '/' ~ i.credential_type ~ '/' ~ i.name -%}{%- endif -%}
+              {%- if kind == 'credential_types' -%}{%- set key = i.kind ~ '/' ~ i.name -%}{%- endif -%}
+              {%- if kind not in ['schedules', 'inventory_sources'] and key in existing -%}
+                {%- set ns.items = ns.items + [kind ~ ': ' ~ key] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ ns.items }}
+
+    - name: Delete test custom role definitions
+      ansible.controller.role_definition:
+        name: "{{ item.name }}"
+        content_type: "{{ item.content_type }}"
+        permissions: "{{ item.permissions }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.role_definitions | default([]) }}"
+      loop_control: {label: "{{ item.name }}"}
+
+    - name: Delete test schedules
+      ansible.controller.schedule:
+        name: "{{ item.name }}"
+        unified_job_template: "{{ item.unified_job_template }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.schedules | default([]) }}"
+      loop_control: {label: "{{ item.unified_job_template }} / {{ item.name }}"}
+
+    - name: Delete test workflow job templates
+      ansible.controller.workflow_job_template:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization | default(omit, true) }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.workflow_job_templates | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test job templates
+      ansible.controller.job_template:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization | default(omit, true) }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.job_templates | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test inventory sources
+      ansible.controller.inventory_source:
+        name: "{{ item.name }}"
+        inventory: "{{ item.inventory }}"
+        organization: "{{ item.organization | default(omit, true) }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.inventory_sources | default([]) }}"
+      loop_control: {label: "{{ item.inventory }} / {{ item.name }}"}
+
+    - name: Delete test inventories (their hosts and groups go with them)
+      ansible.controller.inventory:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.inventories | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test projects
+      ansible.controller.project:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization | default(omit, true) }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.projects | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test notification templates
+      ansible.controller.notification_template:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.notification_templates | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test execution environments
+      ansible.controller.execution_environment:
+        name: "{{ item.name }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.execution_environments | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Delete test credentials
+      ansible.controller.credential:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization | default(omit, true) }}"
+        credential_type: "{{ item.credential_type }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.credentials | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.credential_type }} / {{ item.name }}"}
+
+    - name: Delete test credential types
+      ansible.controller.credential_type:
+        name: "{{ item.name }}"
+        kind: "{{ item.kind }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.credential_types | default([]) }}"
+      loop_control: {label: "{{ item.kind }} / {{ item.name }}"}
+
+    # Teams last, and their role assignments first: deleting a team that still holds Credential Admin
+    # left that credential unreadable on B (HTTP 500 on owner_teams) in the test. The credential may be
+    # one this cleanup keeps (for example one B had before the migration).
+    - name: Find the test teams on B's gateway (read-only)
+      ansible.builtin.uri:
+        url: "{{ destination_host }}/api/gateway/v1/teams/?name={{ item.name | urlencode }}&organization__name={{ item.organization | urlencode }}"
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ cleanup_plan.delete.teams | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+      register: cleanup_gateway_teams
+      no_log: true
+
+    - name: Read the role assignments of those teams (read-only)
+      ansible.builtin.uri:
+        url: "{{ destination_host }}/api/gateway/v1/role_team_assignments/?team={{ item.json.results[0].id }}&page_size=200"
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ cleanup_gateway_teams.results | default([]) | selectattr('json.count', 'equalto', 1) | list }}"
+      loop_control: {label: "{{ item.item.organization }} / {{ item.item.name }}"}
+      register: cleanup_team_assignments
+      no_log: true
+
+    - name: Stop if a team has more than 200 role assignments
+      ansible.builtin.assert:
+        that: item.json.count == item.json.results | length
+        fail_msg: "{{ item.item.item.name }} has {{ item.json.count }} role assignments; only 200 are read."
+        quiet: true
+      loop: "{{ cleanup_team_assignments.results | default([]) }}"
+      loop_control: {label: "{{ item.item.item.organization }} / {{ item.item.item.name }}"}
+
+    - name: Remove the role assignments of the test teams
+      ansible.builtin.uri:
+        url: "{{ destination_host }}/api/gateway/v1/role_team_assignments/{{ item.id }}/"
+        method: DELETE
+        status_code: [204, 404]
+        headers:
+          Authorization: "Bearer {{ destination_token }}"
+        validate_certs: "{{ destination_validate_certs | bool }}"
+      loop: "{{ cleanup_team_assignments.results | default([]) | map(attribute='json.results') | flatten(levels=1) | list }}"
+      loop_control: {label: "{{ item.summary_fields.role_definition.name | default('role') }} on {{ item.content_type }} {{ item.object_id }}"}
+
+    - name: Delete the test teams on B's gateway
+      ansible.platform.team:
+        name: "{{ item.name }}"
+        organization: "{{ item.organization }}"
+        state: absent
+      loop: "{{ cleanup_plan.delete.teams | default([]) }}"
+      loop_control: {label: "{{ item.organization }} / {{ item.name }}"}
+
+    - name: Show what could not be deleted with ansible.controller
+      ansible.builtin.debug:
+        msg: "Not deletable with ansible.controller (report separately): {{ cleanup_plan.created_but_not_deletable }}"
+      when: cleanup_plan.created_but_not_deletable | length > 0
