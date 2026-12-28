@@ -189,6 +189,8 @@ def _rbac(assets, data):
     for kind, who in (("role_team_assignments", "team"), ("role_user_assignments", "user")):
         out[kind] = []
         for a in assets.get(kind, []):
+            if "content_object" not in a.get("related", {}):
+                continue  # a global role (e.g. Platform Auditor): managed in the gateway
             sf = a["summary_fields"]
             otype = RBAC_TYPES.get(a["content_type"])
             oname = sf["content_object"]["name"]

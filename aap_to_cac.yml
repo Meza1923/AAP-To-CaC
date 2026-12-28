@@ -97,13 +97,14 @@
                                  query_params={'managed': false}, **cac_all) }}"
 
         # An assignment names its object, but not the object's organization.
+        # Global roles (e.g. Platform Auditor) have no object: they are skipped.
         - name: Read the organization of each assigned object
           ansible.builtin.set_fact:
             cac_rbac_orgs: "{{ cac_rbac_orgs | default({}) | combine({item: cac_object.summary_fields.organization | default({})}) }}"
           vars:
             cac_object: "{{ lookup('ansible.controller.controller_api', item | regex_replace('^/api/controller/v2/', '')) }}"
           loop: "{{ (cac_rbac.role_team_assignments | default([]) + cac_rbac.role_user_assignments | default([]))
-                    | map(attribute='related.content_object') | unique }}"
+                    | selectattr('related.content_object', 'defined') | map(attribute='related.content_object') | unique }}"
 
         - name: Create the export folder
           ansible.builtin.file:
