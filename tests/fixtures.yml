@@ -13,6 +13,8 @@
     p: cactest-a2c
     cac_fixture_state: present
     cac_git_url: https://github.com/ansible/test-playbooks.git
+    # Turns a name into the ID the role assignment modules need.
+    cac_id: {expect_one: true, return_ids: true}
 
   tasks:
     - name: Create the fixtures
@@ -263,6 +265,41 @@
             rrule: DTSTART:20270101T000000Z RRULE:FREQ=WEEKLY;INTERVAL=1
             enabled: false
 
+        # Manual like credentials: the CaC only refers to users by name.
+        - name: Manual user
+          ansible.controller.user:
+            username: "{{ p }}-user"
+            password: "{{ lookup('ansible.builtin.password', '/dev/null', length=24) }}"
+            update_secrets: false
+          no_log: true
+
+        - name: Custom role definition
+          ansible.controller.role_definition:
+            name: "{{ p }}-role"
+            description: round-trip custom role
+            content_type: awx.jobtemplate
+            permissions: [awx.execute_jobtemplate, awx.view_jobtemplate]
+
+        - name: Team role assignments (custom role, managed roles, an organization)
+          ansible.controller.role_team_assignment:
+            team: "{{ p }}-team"
+            role_definition: "{{ item.role }}"
+            object_id: "{{ lookup('ansible.controller.controller_api', item.type, query_params=item.query, **cac_id) }}"
+          loop:
+            - {role: "{{ p }}-role", type: job_templates, query: {name: "{{ p }}-jt", organization__name: "{{ p }}-org"}}
+            - {role: Project Use, type: projects, query: {name: "{{ p }}-project", organization__name: "{{ p }}-org"}}
+            - {role: Organization Audit, type: organizations, query: {name: "{{ p }}-org"}}
+
+        - name: User role assignments (a workflow, a manual credential)
+          ansible.controller.role_user_assignment:
+            user: "{{ p }}-user"
+            role_definition: "{{ item.role }}"
+            object_id: "{{ lookup('ansible.controller.controller_api', item.type, query_params=item.query, **cac_id) }}"
+          loop:
+            - {role: WorkflowJobTemplate Execute, type: workflow_job_templates,
+               query: {name: "{{ p }}-wf", organization__name: "{{ p }}-org"}}
+            - {role: Credential Use, type: credentials, query: {name: "{{ p }}-machine", organization__name: Default}}
+
     - name: Delete the fixtures, dependents first
       when: cac_fixture_state == 'absent'
       block:
@@ -320,7 +357,15 @@
             kind: cloud
             state: absent
 
-        - name: Manual credential and notification template
+        # Its assignments went with the job template and the team.
+        - name: Custom role definition
+          ansible.controller.role_definition:
+            name: "{{ p }}-role"
+            content_type: awx.jobtemplate
+            permissions: [awx.execute_jobtemplate]
+            state: absent
+
+        - name: Manual credential, notification template and user
           when: cac_fixture_delete_manual | default(false) | bool
           block:
             - name: Credential
@@ -334,4 +379,9 @@
               ansible.controller.notification_template:
                 name: "{{ p }}-webhook"
                 organization: Default
+                state: absent
+
+            - name: User (its assignments go with it)
+              ansible.controller.user:
+                username: "{{ p }}-user"
                 state: absent

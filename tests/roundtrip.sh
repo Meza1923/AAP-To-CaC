@@ -13,7 +13,8 @@ ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"
   \"notification_templates\": [\"$P-webhook\"], \"execution_environments\": [\"$P-ee\"],
   \"projects\": [\"$P-project\"], \"inventory\": [\"$P-inv\", \"$P-smart\"],
   \"inventory_sources\": [\"$P-src\"], \"job_templates\": [\"$P-jt\"],
-  \"workflow_job_templates\": [\"$P-wf\"], \"schedules\": [\"$P-sched\", \"$P-src-sched\"]}}"
+  \"workflow_job_templates\": [\"$P-wf\"], \"schedules\": [\"$P-sched\", \"$P-src-sched\"]},
+  \"cac_export_role_definitions\": [\"$P-role\"]}"
 # How the generated playbook connects: an existing token (cac_token).
 AUTH='{"aap_hostname": "{{ lookup(\"env\", \"CONTROLLER_HOST\") }}",
   "cac_token": "{{ lookup(\"env\", \"CONTROLLER_OAUTH_TOKEN\") }}",

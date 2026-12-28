@@ -36,17 +36,74 @@
       job_templates: all
       workflow_job_templates: all
       schedules: all
+    # Custom role definitions to export: all, or a list of names. Role
+    # assignments are exported for the objects the CaC manages.
+    cac_export_role_definitions: all
+    # Kinds to export: all, or a list to save time, e.g.
+    #   -e '{"cac_export_kinds": ["role_team_assignments"]}'
+    # The other kinds keep their data from the last export file. Names as in
+    # roles/deploy_<kind>, plus credentials and notification_templates; labels
+    # come with job_templates and workflow_job_templates.
+    cac_export_kinds: all
+    cac_api_kinds: [role_definitions, role_team_assignments, role_user_assignments]
+    cac_known_kinds: "{{ cac_export_assets.keys() | map('regex_replace', '^inventory$', 'inventories') | list
+                         + ['labels'] + cac_api_kinds }}"
+    cac_kinds: "{{ cac_known_kinds if cac_export_kinds == 'all' else cac_export_kinds }}"
 
   tasks:
-    - name: Export (takes a few minutes)
+    - name: Export (a full export takes a few minutes)
       tags: export
+      vars:
+        # The last export: a partial export updates it.
+        cac_previous: "{{ {} if cac_export_kinds == 'all'
+                          else lookup('ansible.builtin.file', cac_export_file, errors='ignore') | default('{}', true) | from_json }}"
+        # Kinds read by ansible.controller.export (labels come with the templates).
+        cac_module_assets: "{{ cac_export_assets | dict2items | selectattr('key', 'in',
+                               cac_kinds | map('regex_replace', '^inventories$', 'inventory') | list
+                               + (['job_templates', 'workflow_job_templates'] if 'labels' in cac_kinds else []))
+                               | items2dict }}"
       block:
+        - name: Check the kinds to export
+          ansible.builtin.assert:
+            that:
+              - cac_kinds | difference(cac_known_kinds) | length == 0
+              - cac_export_kinds == 'all' or cac_previous | length > 0
+            fail_msg: >-
+              cac_export_kinds: use 'all' or a list of {{ cac_known_kinds | join(', ') }}.
+              A partial export needs a full export first ({{ cac_export_file }}).
+            quiet: true
+
         - name: Export the objects
-          ansible.controller.export: "{{ cac_export_assets }}"
+          ansible.controller.export: "{{ cac_module_assets }}"
           environment:  # awxkit needs the AAP 2.5+ controller API path
             CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: /api/controller/
             AWXKIT_API_BASE_PATH: /api/controller/
           register: cac_export
+          when: cac_module_assets | length > 0
+
+        - name: Read the custom roles and the role assignments (not in the export)
+          ansible.builtin.set_fact:
+            cac_rbac: "{{ {} | combine(
+                {'role_definitions': cac_roles if cac_export_role_definitions == 'all'
+                 else cac_roles | selectattr('name', 'in', cac_export_role_definitions)}
+                if 'role_definitions' in cac_kinds else {},
+                {'role_team_assignments': query('ansible.controller.controller_api', 'role_team_assignments', **cac_all)}
+                if 'role_team_assignments' in cac_kinds else {},
+                {'role_user_assignments': query('ansible.controller.controller_api', 'role_user_assignments', **cac_all)}
+                if 'role_user_assignments' in cac_kinds else {}) }}"
+          vars:
+            cac_all: {return_all: true, max_objects: 1000000}
+            cac_roles: "{{ query('ansible.controller.controller_api', 'role_definitions',
+                                 query_params={'managed': false}, **cac_all) }}"
+
+        # An assignment names its object, but not the object's organization.
+        - name: Read the organization of each assigned object
+          ansible.builtin.set_fact:
+            cac_rbac_orgs: "{{ cac_rbac_orgs | default({}) | combine({item: cac_object.summary_fields.organization | default({})}) }}"
+          vars:
+            cac_object: "{{ lookup('ansible.controller.controller_api', item | regex_replace('^/api/controller/v2/', '')) }}"
+          loop: "{{ (cac_rbac.role_team_assignments | default([]) + cac_rbac.role_user_assignments | default([]))
+                    | map(attribute='related.content_object') | unique }}"
 
         - name: Create the export folder
           ansible.builtin.file:
@@ -56,7 +113,9 @@
 
         - name: Write the export file
           ansible.builtin.copy:
-            content: "{{ cac_export.assets | to_nice_json(indent=1) }}\n"
+            content: "{{ cac_previous | combine(cac_export.assets | default({}), cac_rbac,
+                         {'rbac_object_orgs': cac_previous.rbac_object_orgs | default({}) | combine(cac_rbac_orgs | default({}))})
+                         | to_nice_json(indent=1) }}\n"
             dest: "{{ cac_export_file }}"
             mode: "0640"
 
@@ -86,7 +145,7 @@
               # Generated from an AAP export. Names must match the objects in AAP exactly.
               # yamllint disable rule:line-length
               {{ {'controller_' ~ item.key: item.value} | aap_cac_yaml
-                 | regex_replace('^(controller_\w+:)', '\1  # noqa: var-naming[no-role-prefix]') }}
+                 | regex_replace('^(controller_\w+:.*)', '\1  # noqa: var-naming[no-role-prefix]') }}
             dest: "{{ cac_output_dir }}/aap_config_as_code/roles/deploy_{{ item.key }}/vars/main.yml"
             mode: "0644"
           loop: "{{ cac_data | dict2items }}"
@@ -98,3 +157,4 @@
             msg:
               credentials: "{{ cac_assets.credentials | default([]) | map(attribute='name') | unique }}"
               notification_templates: "{{ cac_assets.notification_templates | default([]) | map(attribute='name') }}"
+              users: "{{ cac_data.role_user_assignments | map(attribute='user') | unique }}"

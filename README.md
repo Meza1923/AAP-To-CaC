@@ -50,6 +50,19 @@ ansible-navigator run aap_to_cac.yml --tags export      # export only: refresh e
 ansible-navigator run aap_to_cac.yml --tags transform   # transform only: rebuild output/ from the last export
 ```
 
+**Export only some kinds** to save time. The other kinds keep their data from
+the last export, so the output is still complete (a full export must exist):
+
+```bash
+ansible-navigator run aap_to_cac.yml -e '{"cac_export_kinds": ["role_team_assignments"]}'   # ~30 s
+ansible-navigator run aap_to_cac.yml -e '{"cac_export_kinds": ["job_templates", "schedules"]}'
+```
+
+Kind names are those of `roles/deploy_<kind>` (`organizations`, `teams`,
+`job_templates`, `role_team_assignments`...), plus `credentials` and
+`notification_templates`. `labels` re-exports the job and workflow templates
+they come from. A wrong name stops the run and lists the valid ones.
+
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
 Add `-e cac_output_dir=<folder>` to write elsewhere; the folder must be inside
 this project, because `ansible-navigator` mounts only the project folder into
@@ -81,14 +94,43 @@ as is. All fields are kept, including those equal to AAP defaults, so a run
 also undoes manual changes. Kinds, in deploy order: credential types,
 organizations, teams, labels, execution environments, projects, inventories,
 inventory sources, job templates, workflow job templates (with their nodes),
-schedules.
+schedules, custom role definitions, team role assignments, user role assignments.
+
+### Role assignments (RBAC)
+
+`ansible.controller.export` has no role data, so the playbook also reads the
+custom role definitions and the team and user role assignments from the API.
+An assignment is generated when the CaC manages its object (or refers to it by
+name: credentials, notification templates, the `Default` organization) and,
+for a team, the team. So assignments on the other built-in objects (`Demo *`),
+on the CaC's own job and project (`cac_exclude_regex`) and on instance groups
+are not generated.
+
+Git holds names only, e.g.:
+
+```yaml
+controller_role_team_assignments:
+  - team: ops
+    team_organization: CaC
+    role_definition: JobTemplate Execute
+    object_type: job_templates
+    object_name: deploy-web
+    object_organization: CaC
+    state: present
+```
+
+At run time the CaC looks up the IDs the modules need with the
+`ansible.controller.controller_api` lookup. `cac_export_role_definitions`
+(default `all`, or a list of names) selects the custom roles to export.
+Removing an entry does not revoke the role: set `state: absent`.
 
 ## Not generated
 
 - **Credentials and notification templates**: they hold secrets. The CaC refers
   to them by name, so they must exist in AAP first.
 - **Survey password defaults** and **host_config_key**: secrets, set them by hand.
-- **Users, hosts and groups**: out of scope.
+- **Users, hosts and groups**: out of scope. User role assignments refer to
+  users by name: they must exist in AAP first (the playbook lists them).
 - **Built-in objects**: `Default` organization, `Demo *` objects, built-in
   execution environments, system job schedules, sources of constructed inventories.
 
