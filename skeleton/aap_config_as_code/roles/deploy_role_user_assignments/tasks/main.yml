@@ -1,0 +1,19 @@
+---
+# Gives each user in vars/main.yml its role on an object. Git holds names
+# only: the IDs the module needs are looked up in AAP at run time. Removing an
+# entry does not revoke the role: set "state: absent" for that.
+- name: Ensure AAP user role assignments are configured
+  ansible.controller.role_user_assignment:
+    user: "{{ item.user }}"
+    role_definition: "{{ item.role_definition }}"
+    object_id: "{{ lookup('ansible.controller.controller_api', item.object_type, query_params=cac_object, **cac_lookup) }}"
+    state: "{{ item.state }}"
+    controller_host: "{{ cac_auth.controller_host }}"
+    controller_oauthtoken: "{{ cac_auth.controller_oauthtoken }}"
+    validate_certs: "{{ cac_auth.validate_certs }}"
+  vars:
+    cac_object: "{{ {'name': item.object_name} | combine({'organization__name': item.object_organization}
+                    if item.object_organization is defined else {}) }}"
+  loop: "{{ controller_role_user_assignments }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.user }} is {{ item.role_definition }} on {{ item.object_type }} {{ item.object_name }}"

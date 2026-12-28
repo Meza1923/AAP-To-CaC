@@ -15,6 +15,13 @@
       controller_host: "{{ controller_host }}"
       controller_oauthtoken: "{{ cac_token | default(generated_token.ansible_facts.aap_token.token) }}"
       validate_certs: "{{ controller_validate_certs }}"
+    # Options of the controller_api lookup that turns names into IDs.
+    cac_lookup:
+      host: "{{ cac_auth.controller_host }}"
+      aap_token: "{{ cac_auth.controller_oauthtoken }}"
+      verify_ssl: "{{ cac_auth.validate_certs }}"
+      expect_one: true
+      return_ids: true
 
   tasks:
     - name: Show which commit this job applies
@@ -72,6 +79,15 @@
         - name: Deploy schedules
           ansible.builtin.include_role:
             name: deploy_schedules
+        - name: Deploy custom role definitions
+          ansible.builtin.include_role:
+            name: deploy_role_definitions
+        - name: Deploy team role assignments
+          ansible.builtin.include_role:
+            name: deploy_role_team_assignments
+        - name: Deploy user role assignments
+          ansible.builtin.include_role:
+            name: deploy_role_user_assignments
       always:
         # A token cannot delete itself: this logs in with the password.
         - name: Delete the temporary token

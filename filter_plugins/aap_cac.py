@@ -56,8 +56,16 @@ KINDS = [
                                 "description"] + PROMPTS),
 ]
 
+# Role assignments: object type -> API endpoint (the CaC looks the object up there).
+RBAC_TYPES = {"awx.jobtemplate": "job_templates", "awx.workflowjobtemplate": "workflow_job_templates",
+              "awx.inventory": "inventories", "awx.project": "projects",
+              "awx.credential": "credentials", "awx.notificationtemplate": "notification_templates",
+              "awx.executionenvironment": "execution_environments",
+              "shared.organization": "organizations", "shared.team": "teams"}
+RBAC_KINDS = ["role_definitions", "role_team_assignments", "role_user_assignments"]
+
 # Objects every AAP has: not generated.
-BUILTIN = {"Default", "Demo Project", "Demo Inventory", "Demo Job Template",
+BUILTIN = {"Default", "Demo Project", "Demo Inventory", "Demo Job Template", "Demo Credential",
            "Default execution environment", "Minimal execution environment",
            "Control Plane Execution Environment"}
 VARS_FIELDS = ("variables", "extra_vars", "source_vars")
@@ -159,7 +167,46 @@ def aap_export_to_cac(assets, exclude=""):
               for o in assets.get(key, []) for lbl in o.get("related", {}).get("labels", [])}
     data["labels"] = [{"name": n, "state": "present", "organization": org}
                       for n, org in sorted(labels, key=str)]
-    return {kind: data[kind] for kind, _, _ in KINDS}  # deploy order
+    out = {kind: data[kind] for kind, _, _ in KINDS}  # deploy order
+    out.update(_rbac(assets, out))
+    return out
+
+
+def _rbac(assets, data):
+    """Custom roles and role assignments, by name. An assignment is kept when
+    the CaC manages its object (or refers to it by name: credentials,
+    notification templates, the Default organization), and, for a team, the team."""
+    managed = {(kind, e["name"], e.get("organization")) for kind, es in data.items() for e in es}
+    managed |= {(key, o["name"], _org(o)) for key in ("credentials", "notification_templates")
+                for o in assets.get(key, []) if o["name"] not in BUILTIN}
+    managed.add(("organizations", "Default", None))  # every AAP has it: roles on it are kept
+    team_org = {e["name"]: e["organization"] for e in data["teams"]}
+    orgs = assets.get("rbac_object_orgs", {})
+    out = {"role_definitions": sorted(
+        ({"name": r["name"], "description": r["description"], "content_type": r["content_type"],
+          "permissions": sorted(r["permissions"]), "state": "present"}
+         for r in assets.get("role_definitions", [])), key=lambda e: e["name"])}
+    for kind, who in (("role_team_assignments", "team"), ("role_user_assignments", "user")):
+        out[kind] = []
+        for a in assets.get(kind, []):
+            sf = a["summary_fields"]
+            otype = RBAC_TYPES.get(a["content_type"])
+            oname = sf["content_object"]["name"]
+            oorg = orgs.get(a["related"]["content_object"], {}).get("name")
+            if (otype, oname, oorg) not in managed:
+                continue
+            e = {who: sf[who]["name"] if who == "team" else sf[who]["username"]}
+            if who == "team":
+                if e["team"] not in team_org:
+                    continue
+                e["team_organization"] = team_org[e["team"]]
+            e.update(role_definition=sf["role_definition"]["name"], object_type=otype, object_name=oname)
+            if oorg:
+                e["object_organization"] = oorg
+            e["state"] = "present"
+            out[kind].append(e)
+        out[kind].sort(key=lambda e: [str(v) for v in e.values()])
+    return out
 
 
 class _Dumper(yaml.SafeDumper):
