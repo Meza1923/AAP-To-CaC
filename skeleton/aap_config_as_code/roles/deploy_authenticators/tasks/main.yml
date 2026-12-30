@@ -1,0 +1,12 @@
+---
+# Makes the gateway match the entries in vars/main.yml: each entry holds the
+# module options, passed as they are. Unlisted objects and fields stay unchanged.
+# Secrets in configuration are references to cac_authenticator_secrets, given
+# at run time ({authenticator name: {configuration key: value}}), never in Git.
+# The module cannot read secrets back, so an entry with one is always "changed".
+- name: Ensure AAP authenticators are configured
+  ansible.platform.authenticator: "{{ item | combine(cac_gateway_auth) }}"
+  loop: "{{ controller_authenticators }}"
+  loop_control:
+    label: "{{ item.state }}: {{ item.name }}"
+  no_log: true  # configuration holds secrets

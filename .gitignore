@@ -2,3 +2,4 @@ export/
 output/
 tests/work/
 __pycache__/
+.ansible/
