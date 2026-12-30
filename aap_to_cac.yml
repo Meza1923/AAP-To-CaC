@@ -8,6 +8,8 @@
 #                                       # authenticators and their maps (export + transform)
 #   ansible-navigator run aap_to_cac.yml --tags instance   # only the instances (execution
 #                                       # and hop nodes), instance groups and their links
+#   ansible-navigator run aap_to_cac.yml --tags credentials   # only the credentials and
+#                                       # their lookups (credential input sources, e.g. CyberArk)
 # The filters aap_export_to_cac and aap_cac_yaml are Python, in
 # filter_plugins/aap_cac.py (loaded through ansible.cfg).
 # Connection: CONTROLLER_HOST, CONTROLLER_OAUTH_TOKEN and CONTROLLER_VERIFY_SSL
@@ -25,8 +27,9 @@
     # Set to "" to keep them all.
     cac_exclude_regex: cac
     # Every kind except users (out of scope) and applications (gateway in 2.5+).
-    # Credentials and notification templates hold secrets: they are exported
-    # only to list them; the CaC refers to them by name.
+    # A credential is generated only when all its secrets come from lookups
+    # (e.g. CyberArk); the others, and notification templates, are listed as
+    # manual and the CaC refers to them by name.
     cac_export_assets:
       organizations: all
       teams: all
@@ -57,14 +60,15 @@
     # come with job_templates and workflow_job_templates.
     cac_export_kinds: all
     # Kinds read from the controller and gateway APIs (not in the export module).
-    cac_api_kinds: [role_definitions, role_team_assignments, role_user_assignments,
-                    instances, instance_groups, authenticators, authenticator_maps]
+    cac_api_kinds: [credential_input_sources, role_definitions, role_team_assignments,
+                    role_user_assignments, instances, instance_groups, authenticators, authenticator_maps]
     cac_known_kinds: "{{ cac_export_assets.keys() | map('regex_replace', '^inventory$', 'inventories') | list
                          + ['labels'] + cac_api_kinds }}"
     # These tags, alone or together, export only their kinds.
     cac_tag_kinds:
       authenticator: [authenticators, authenticator_maps]
       instance: [instances, instance_groups]
+      credentials: [credentials, credential_input_sources]
     cac_tag_only: "{{ ansible_run_tags | difference(cac_tag_kinds.keys()) | length == 0 }}"
     cac_kinds: "{{ cac_tag_kinds | dict2items | selectattr('key', 'in', ansible_run_tags) | map(attribute='value') | flatten
                    if cac_tag_only else cac_known_kinds if cac_export_kinds == 'all' else cac_export_kinds }}"
@@ -86,7 +90,7 @@
                                | items2dict }}"
       block:
         - name: Check the kinds to export
-          tags: [authenticator, instance]
+          tags: [authenticator, instance, credentials]
           ansible.builtin.assert:
             that:
               - cac_kinds | difference(cac_known_kinds) | length == 0
@@ -97,6 +101,7 @@
             quiet: true
 
         - name: Export the objects
+          tags: credentials
           ansible.controller.export: "{{ cac_module_assets }}"
           environment:  # awxkit needs the AAP 2.5+ controller API path
             CONTROLLER_OPTIONAL_API_URLPATTERN_PREFIX: /api/controller/
@@ -128,6 +133,18 @@
             cac_object: "{{ lookup('ansible.controller.controller_api', item | regex_replace('^/api/controller/v2/', '')) }}"
           loop: "{{ (cac_rbac.role_team_assignments | default([]) + cac_rbac.role_user_assignments | default([]))
                     | selectattr('related.content_object', 'defined') | map(attribute='related.content_object') | unique }}"
+
+        # Which secrets come from a lookup (e.g. CyberArk), and the credentials'
+        # IDs, names, types and organizations to tell them apart.
+        - name: Read the credential lookups (not in the export)
+          tags: credentials
+          ansible.builtin.set_fact:
+            cac_credential_lookups:
+              credential_input_sources: "{{ query('ansible.controller.controller_api', 'credential_input_sources', **cac_all) }}"
+              credential_refs: "{{ query('ansible.controller.controller_api', 'credentials', **cac_all) }}"
+          vars:
+            cac_all: {return_all: true, max_objects: 1000000}
+          when: "'credential_input_sources' in cac_kinds"
 
         - name: Read the instances and the instance groups (not in the export)
           tags: instance
@@ -189,17 +206,17 @@
                                     else cac_all_authenticators | selectattr('name', 'in', cac_export_authenticators) }}"
 
         - name: Create the export folder
-          tags: [authenticator, instance]
+          tags: [authenticator, instance, credentials]
           ansible.builtin.file:
             path: "{{ cac_export_file | dirname }}"
             state: directory
             mode: "0750"
 
         - name: Write the export file
-          tags: [authenticator, instance]
+          tags: [authenticator, instance, credentials]
           ansible.builtin.copy:
             content: "{{ cac_previous | combine(cac_export.assets | default({}), cac_rbac | default({}), cac_gateway | default({}),
-                         cac_instances | default({}),
+                         cac_instances | default({}), cac_credential_lookups | default({}),
                          {'rbac_object_orgs': cac_previous.rbac_object_orgs | default({}) | combine(cac_rbac_orgs | default({}))},
                          {'instance_group_links': cac_previous.instance_group_links | default({}) | combine(cac_ig_links | default({}))})
                          | to_nice_json(indent=1) }}\n"
@@ -207,7 +224,7 @@
             mode: "0640"
 
     - name: Transform
-      tags: [transform, authenticator, instance]
+      tags: [transform, authenticator, instance, credentials]
       vars:
         cac_assets: "{{ lookup('ansible.builtin.file', cac_export_file) | from_json }}"
         cac_data: "{{ cac_assets | aap_export_to_cac(cac_exclude_regex) }}"
@@ -242,7 +259,8 @@
         - name: Show what must exist in AAP by hand (never in Git)
           ansible.builtin.debug:
             msg:
-              credentials: "{{ cac_assets.credentials | default([]) | map(attribute='name') | unique }}"
+              # Typed secrets, lookup credentials (e.g. CyberArk) and personal credentials.
+              credentials: "{{ cac_assets | aap_cac_manual_credentials(cac_data) }}"
               notification_templates: "{{ cac_assets.notification_templates | default([]) | map(attribute='name') }}"
               users: "{{ cac_data.role_user_assignments | map(attribute='user') | unique }}"
               # Give them at deploy time as cac_authenticator_secrets: {authenticator: {key: value}}

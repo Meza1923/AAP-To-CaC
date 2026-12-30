@@ -1,0 +1,12 @@
+---
+# Runs once the execution environments, credentials and instance groups exist:
+# an organization must exist before them, so its links to them are set last.
+- name: Set the default execution environment, galaxy credentials and instance groups of organizations
+  ansible.controller.organization: "{{ {'name': item.name} | combine(item | dict2items | selectattr('key', 'in', cac_org_links)
+                                       | items2dict, cac_auth) }}"
+  vars:
+    cac_org_links: [default_environment, galaxy_credentials, instance_groups]
+  loop: "{{ controller_organizations }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.keys() | intersect(cac_org_links) | length > 0
