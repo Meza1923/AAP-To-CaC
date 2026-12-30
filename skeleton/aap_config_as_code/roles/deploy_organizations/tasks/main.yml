@@ -4,7 +4,7 @@
 # The links to other kinds are left out here: links.yml sets them once the
 # execution environments, credentials and instance groups exist.
 - name: Ensure AAP organizations are configured
-  ansible.controller.organization: "{{ item | combine(cac_auth, {'default_environment': omit, 'galaxy_credentials': omit, 'instance_groups': omit}) }}"
+  ansible.controller.organization: "{{ item | combine({'default_environment': omit, 'galaxy_credentials': omit, 'instance_groups': omit}) }}"
   loop: "{{ controller_organizations }}"
   loop_control:
     label: "{{ item.state }}: {{ item.name }}"

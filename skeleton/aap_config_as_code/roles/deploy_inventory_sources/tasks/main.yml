@@ -2,7 +2,7 @@
 # Makes AAP match the entries in vars/main.yml: each entry holds the module
 # options, passed as they are. Unlisted objects and fields stay unchanged.
 - name: Ensure AAP inventory sources are configured
-  ansible.controller.inventory_source: "{{ item | combine(cac_auth) }}"
+  ansible.controller.inventory_source: "{{ item }}"
   loop: "{{ controller_inventory_sources }}"
   loop_control:
     label: "{{ item.state }}: {{ item.name }}"

@@ -99,7 +99,7 @@ user role assignments, and the authenticator secrets the CaC needs at run time.
 | `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` and `aap_cac_manual_credentials` list what stays manual. |
 | `ansible.cfg` | Loads the filters from `filter_plugins/`. |
 | `ansible-navigator.yml` | The execution environment and settings for `ansible-navigator run`. |
-| `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml`, `controller_vars.yml`, and one small task file per kind. |
+| `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml` and one small task file per kind. |
 | `tests/` | Round-trip test on a live AAP. |
 
 Only the `roles/deploy_<kind>/vars/main.yml` files are generated. Each entry
@@ -266,11 +266,16 @@ Outside AAP, from this folder, with a token (scope Write):
 
 ```bash
 ansible-navigator run output/aap_config_as_code/deploy_main.yaml \
-  -e aap_hostname="$CONTROLLER_HOST" -e cac_token="$CONTROLLER_OAUTH_TOKEN"
+  -e aap_hostname="$CONTROLLER_HOST" -e aap_token="$CONTROLLER_OAUTH_TOKEN" \
+  -e aap_validate_certs="$CONTROLLER_VERIFY_SSL"
 ```
 
-Without `cac_token`, it logs in with `aap_username` and `aap_password` (what
-the AAP credential of the job template gives) and uses a temporary token.
+The connection uses the variables of the AAP credential (`aap_hostname`,
+`aap_token`, `aap_username`, `aap_password`, `aap_validate_certs`): in AAP the
+job template's credential gives them, outside AAP pass them with `-e`.
+`deploy_main.yaml` sets them once as `module_defaults` for both collections,
+so the roles pass only their entries. With a token, the run uses it; with only
+a username and password, it makes a temporary token and deletes it at the end.
 
 If an authenticator has secrets, give them as `cac_authenticator_secrets`,
 `{authenticator name: {configuration key: value}}`; the export run lists the
