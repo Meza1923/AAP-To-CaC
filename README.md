@@ -33,7 +33,9 @@ read -rsp 'AAP token: ' CONTROLLER_OAUTH_TOKEN && export CONTROLLER_OAUTH_TOKEN
 **Token.** In AAP, open your user (top right) and create an API token on its
 **Tokens** tab. Scope **Read** is enough for the export; the test and running
 the output need **Write**. `read -rs` keeps the token out of files and shell
-history.
+history. Every export run first checks the token and shows the user it
+belongs to; a wrong token, host or certificate setting stops the run with the
+reason, before the export starts.
 
 **Execution environment.** `ansible-navigator.yml` uses the local image
 `localhost/aap-migration-ee:2.7`. Any EE works if it contains `awxkit`,
