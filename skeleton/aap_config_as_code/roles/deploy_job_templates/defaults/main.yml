@@ -1,0 +1,32 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_job_templates_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  job_type: run
+  forks: 0
+  verbosity: 0
+  timeout: 0
+  job_slice_count: 1
+  use_fact_cache: false
+  become_enabled: false
+  diff_mode: false
+  force_handlers: false
+  allow_simultaneous: false
+  prevent_instance_group_fallback: false
+  survey_enabled: false
+  ask_credential_on_launch: false
+  ask_diff_mode_on_launch: false
+  ask_execution_environment_on_launch: false
+  ask_forks_on_launch: false
+  ask_instance_groups_on_launch: false
+  ask_inventory_on_launch: false
+  ask_job_slice_count_on_launch: false
+  ask_job_type_on_launch: false
+  ask_labels_on_launch: false
+  ask_limit_on_launch: false
+  ask_scm_branch_on_launch: false
+  ask_skip_tags_on_launch: false
+  ask_tags_on_launch: false
+  ask_timeout_on_launch: false
+  ask_variables_on_launch: false
+  ask_verbosity_on_launch: false

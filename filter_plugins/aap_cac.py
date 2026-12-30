@@ -439,7 +439,15 @@ def aap_cac_yaml(data):
     return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=10000)
 
 
+def aap_cac_without_defaults(entries, defaults):
+    """Leaves out of each entry the fields equal to the role's defaults/main.yml."""
+    def same(f, v):  # False == 0 in Python, but not in AAP
+        return f in defaults and v == defaults[f] and isinstance(v, bool) == isinstance(defaults[f], bool)
+    return [{f: v for f, v in e.items() if not same(f, v)} for e in entries]
+
+
 class FilterModule:
     def filters(self):
         return {"aap_export_to_cac": aap_export_to_cac, "aap_cac_yaml": aap_cac_yaml,
+                "aap_cac_without_defaults": aap_cac_without_defaults,
                 "aap_cac_secrets": aap_cac_secrets, "aap_cac_manual_credentials": aap_cac_manual_credentials}

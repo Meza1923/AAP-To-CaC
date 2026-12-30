@@ -1,0 +1,5 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_inventories_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  prevent_instance_group_fallback: false

@@ -1,8 +1,8 @@
 ---
-# Makes AAP match the entries in vars/main.yml: each entry holds the module
-# options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes AAP match the entries in vars/main.yml (module options). Fields an
+# entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 - name: Ensure AAP custom role definitions are configured
-  ansible.controller.role_definition: "{{ item }}"
+  ansible.controller.role_definition: "{{ controller_role_definitions_defaults | combine(item) }}"
   loop: "{{ controller_role_definitions }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.name }}"
+    label: "{{ item.state | default(controller_role_definitions_defaults.state) }}: {{ item.name }}"

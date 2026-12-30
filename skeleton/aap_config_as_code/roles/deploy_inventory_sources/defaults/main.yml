@@ -1,0 +1,10 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_inventory_sources_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  overwrite: false
+  overwrite_vars: false
+  update_on_launch: false
+  update_cache_timeout: 0
+  timeout: 0
+  verbosity: 1

@@ -1,0 +1,9 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_instance_groups_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  is_container_group: false
+  max_concurrent_jobs: 0
+  max_forks: 0
+  policy_instance_minimum: 0
+  policy_instance_percentage: 0

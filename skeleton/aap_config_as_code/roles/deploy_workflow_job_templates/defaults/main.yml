@@ -1,0 +1,13 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_workflow_job_templates_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  allow_simultaneous: false
+  survey_enabled: false
+  ask_inventory_on_launch: false
+  ask_labels_on_launch: false
+  ask_limit_on_launch: false
+  ask_scm_branch_on_launch: false
+  ask_skip_tags_on_launch: false
+  ask_tags_on_launch: false
+  ask_variables_on_launch: false

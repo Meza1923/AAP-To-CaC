@@ -1,10 +1,10 @@
 ---
-# Makes AAP match the entries in vars/main.yml: each entry holds the module
-# options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes AAP match the entries in vars/main.yml (module options). Fields an
+# entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 # Only credentials without typed secrets are listed: their secrets come from
 # lookups (deploy_credential_input_sources), so inputs hold no secret.
 - name: Ensure AAP credentials are configured
-  ansible.controller.credential: "{{ item }}"
+  ansible.controller.credential: "{{ controller_credentials_defaults | combine(item) }}"
   loop: "{{ controller_credentials }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.organization }} / {{ item.name }} ({{ item.credential_type }})"
+    label: "{{ item.state | default(controller_credentials_defaults.state) }}: {{ item.organization }} / {{ item.name }} ({{ item.credential_type }})"

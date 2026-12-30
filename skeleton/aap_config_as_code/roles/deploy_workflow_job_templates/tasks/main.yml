@@ -1,8 +1,8 @@
 ---
-# Makes AAP match the entries in vars/main.yml: each entry holds the module
-# options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes AAP match the entries in vars/main.yml (module options). Fields an
+# entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 - name: Ensure AAP workflow job templates are configured
-  ansible.controller.workflow_job_template: "{{ item }}"
+  ansible.controller.workflow_job_template: "{{ controller_workflow_job_templates_defaults | combine(item) }}"
   loop: "{{ controller_workflow_job_templates }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.name }}"
+    label: "{{ item.state | default(controller_workflow_job_templates_defaults.state) }}: {{ item.name }}"
