@@ -1,0 +1,26 @@
+---
+# Links a credential's secret field to a lookup credential (e.g. CyberArk),
+# which must exist in AAP (created by hand: it holds the lookup's own secret).
+# Credentials are found by name, type and organization: names can repeat.
+- name: Ensure AAP credential lookups are configured
+  ansible.controller.credential_input_source:
+    target_credential: "{{ lookup('ansible.controller.controller_api', 'credentials', query_params=cac_target, **cac_lookup) }}"
+    input_field_name: "{{ item.input_field_name }}"
+    source_credential: "{{ lookup('ansible.controller.controller_api', 'credentials', query_params=cac_source, **cac_lookup) }}"
+    metadata: "{{ item.metadata }}"
+    description: "{{ item.description | default(omit) }}"
+    state: "{{ item.state }}"
+    controller_host: "{{ cac_auth.controller_host }}"
+    controller_oauthtoken: "{{ cac_auth.controller_oauthtoken }}"
+    validate_certs: "{{ cac_auth.validate_certs }}"
+  vars:
+    cac_target:
+      name: "{{ item.target_credential }}"
+      credential_type__name: "{{ item.target_credential_type }}"
+      organization__name: "{{ item.target_organization }}"
+    cac_source: "{{ {'name': item.source_credential, 'credential_type__name': item.source_credential_type}
+                    | combine({'organization__name': item.source_organization} if item.source_organization is defined
+                              else {'organization__isnull': true}) }}"
+  loop: "{{ controller_credential_input_sources }}"
+  loop_control:
+    label: "{{ item.target_credential }}.{{ item.input_field_name }} <- {{ item.source_credential }}"

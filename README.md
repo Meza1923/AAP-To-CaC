@@ -50,14 +50,16 @@ ansible-navigator run aap_to_cac.yml --tags export      # export only: refresh e
 ansible-navigator run aap_to_cac.yml --tags transform   # transform only: rebuild output/ from the last export
 ansible-navigator run aap_to_cac.yml --tags authenticator   # only the gateway authenticators and their maps (~30 s)
 ansible-navigator run aap_to_cac.yml --tags instance        # only the instances, instance groups and their links
+ansible-navigator run aap_to_cac.yml --tags credentials     # only the credentials and their lookups (e.g. CyberArk)
 ```
 
 `--tags authenticator` exports the authenticators and their maps, keeps the
 rest of the last export, and rebuilds `output/` (a full export must exist).
 `--tags instance` does the same for the instances and instance groups, and the
 instance groups set on organizations, inventories, job templates and
-schedules. Both tags can go together (`--tags authenticator,instance`); with
-any other tag the run is a normal full one. `--skip-tags` is
+schedules. `--tags credentials` does the same for the credentials and their
+lookups. These tags can go together (`--tags instance,credentials`); with any
+other tag the run is a normal full one. `--skip-tags` is
 not supported; leave kinds out with `cac_export_kinds` instead.
 
 **Export only some kinds** to save time. The other kinds keep their data from
@@ -70,7 +72,8 @@ ansible-navigator run aap_to_cac.yml -e '{"cac_export_kinds": ["job_templates", 
 
 Kind names are those of `roles/deploy_<kind>` (`organizations`, `teams`,
 `job_templates`, `role_team_assignments`, `instances`, `instance_groups`,
-`authenticators`, `authenticator_maps`...), plus `credentials` and `notification_templates`. `labels` re-exports the job and workflow templates
+`authenticators`, `authenticator_maps`, `credentials`,
+`credential_input_sources`...), plus `notification_templates`. `labels` re-exports the job and workflow templates
 they come from. A wrong name stops the run and lists the valid ones.
 
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
@@ -84,8 +87,8 @@ never manage its own job and project (see Activity 2). Give your CaC job and
 project such a name, or set another regex, e.g. `-e cac_exclude_regex='^cac-'`;
 `-e cac_exclude_regex=` keeps everything.
 
-At the end the playbook lists the credentials and notification templates the
-CaC refers to (create them by hand before running the CaC), the users of the
+At the end the playbook lists the manual credentials and the notification
+templates the CaC refers to (create them by hand before running the CaC), the users of the
 user role assignments, and the authenticator secrets the CaC needs at run time.
 
 ## Files
@@ -93,7 +96,7 @@ user role assignments, and the authenticator secrets the CaC needs at run time.
 | File | What it is |
 |---|---|
 | `aap_to_cac.yml` | The playbook: export to `export/aap_export.json`, then write the output. |
-| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` lists the authenticator secrets. |
+| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` and `aap_cac_manual_credentials` list what stays manual. |
 | `ansible.cfg` | Loads the filters from `filter_plugins/`. |
 | `ansible-navigator.yml` | The execution environment and settings for `ansible-navigator run`. |
 | `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml`, `controller_vars.yml`, and one small task file per kind. |
@@ -102,9 +105,9 @@ user role assignments, and the authenticator secrets the CaC needs at run time.
 Only the `roles/deploy_<kind>/vars/main.yml` files are generated. Each entry
 holds the options of its module, and the task passes the entry to the module
 as is. All fields are kept, including those equal to AAP defaults, so a run
-also undoes manual changes. Kinds, in deploy order: instances, instance
-groups, credential types,
-organizations, teams, labels, execution environments, projects, inventories,
+also undoes manual changes. Kinds, in deploy order: instances, credential
+types, organizations, teams, labels, credentials, credential lookups, instance
+groups, execution environments, projects, inventories,
 inventory sources, job templates, workflow job templates (with their nodes),
 schedules, custom role definitions, team role assignments, user role
 assignments, authenticators, authenticator maps.
@@ -115,9 +118,8 @@ assignments, authenticators, authenticator maps.
 custom role definitions and the team and user role assignments from the API.
 An assignment is generated when the CaC manages its object (or refers to it by
 name: credentials, notification templates, the `Default` organization) and,
-for a team, the team. So assignments on the other built-in objects (`Demo *`),
-on the CaC's own job and project (`cac_exclude_regex`) and on instance groups
-are not generated.
+for a team, the team. So assignments on the other built-in objects (`Demo *`)
+and on the CaC's own job and project (`cac_exclude_regex`) are not generated.
 
 Git holds names only, e.g.:
 
@@ -136,6 +138,42 @@ At run time the CaC looks up the IDs the modules need with the
 `ansible.controller.controller_api` lookup. `cac_export_role_definitions`
 (default `all`, or a list of names) selects the custom roles to export.
 Removing an entry does not revoke the role: set `state: absent`.
+
+### Credentials and lookups (e.g. CyberArk)
+
+A credential is generated when none of its secrets is typed into AAP: every
+secret field comes from a lookup (a credential input source: CyberArk Central
+Credential Provider or Conjur, HashiCorp Vault...), or it has no secret. Git
+then holds its non-secret inputs and the lookup, never a secret:
+
+```yaml
+controller_credentials:
+  - name: linux-ssh
+    organization: Ops
+    credential_type: Machine
+    inputs:
+      username: svc-ansible
+    state: present
+
+controller_credential_input_sources:
+  - target_credential: linux-ssh
+    target_credential_type: Machine
+    target_organization: Ops
+    input_field_name: password
+    source_credential: cyberark-ccp
+    source_credential_type: CyberArk Central Credential Provider Lookup
+    source_organization: Default
+    metadata:
+      object_query: Safe=Linux;Object=svc-ansible
+      object_query_format: Exact
+    state: present
+```
+
+These stay manual (the run lists them): the lookup credentials themselves
+(they hold the lookup's own secret, e.g. the CyberArk client certificate),
+credentials with a typed secret (link the secret to CyberArk to move one to
+Git), and personal credentials (no organization). Credentials are found by
+name, type and organization, as two can share a name.
 
 ### Instances and instance groups
 
@@ -202,8 +240,9 @@ controller_authenticators:
 
 ## Not generated
 
-- **Credentials and notification templates**: they hold secrets. The CaC refers
-  to them by name, so they must exist in AAP first.
+- **Notification templates, lookup credentials, credentials with a typed
+  secret, personal credentials**: they hold secrets. The CaC refers to them by
+  name, so they must exist in AAP first.
 - **Survey password defaults** and **host_config_key**: secrets, set them by hand.
 - **Users, hosts and groups**: out of scope. User role assignments refer to
   users by name: they must exist in AAP first (the playbook lists them).

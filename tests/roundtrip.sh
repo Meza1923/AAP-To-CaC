@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 W=tests/work; rm -rf "$W"; mkdir -p "$W"
 P=cactest-a2c
 ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"$P-team\"],
-  \"credential_types\": [\"$P-ctype\"], \"credentials\": [\"$P-machine\"],
+  \"credential_types\": [\"$P-ctype\"], \"credentials\": [\"$P-machine\", \"$P-cyber-machine\", \"$P-cyberark\", \"$P-typed\"],
   \"notification_templates\": [\"$P-webhook\"], \"execution_environments\": [\"$P-ee\"],
   \"projects\": [\"$P-project\"], \"inventory\": [\"$P-inv\", \"$P-smart\"],
   \"inventory_sources\": [\"$P-src\"], \"job_templates\": [\"$P-jt\"],

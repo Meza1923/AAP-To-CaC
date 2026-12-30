@@ -75,6 +75,11 @@ IG_FIELDS = ["is_container_group", "credential", "pod_spec_override", "max_concu
              "policy_instance_list"]
 IG_BUILTIN = {"controlplane", "default"}
 
+# Credentials: generated only when none of their secrets is typed into AAP,
+# i.e. every secret comes from a lookup (credential input source, e.g.
+# CyberArk). The lookup credentials themselves (type kind "external") and the
+# credentials with a typed secret stay manual.
+
 # Gateway authenticators (ansible.platform). The built-in local one is not
 # generated; maps on it are. CALLBACK_URL is computed by the gateway (host + slug).
 AUTH_FIELDS = ["type", "slug", "enabled", "create_objects", "remove_users", "order",
@@ -190,6 +195,7 @@ def aap_export_to_cac(assets, exclude=""):
     _ig_links(assets, data)
     out = _instances(assets)  # deploy order: the nodes and their groups first
     out.update({kind: data[kind] for kind, _, _ in KINDS})
+    out.update(_credentials(assets))
     out.update(_rbac(assets, out))
     out.update(_authenticators(assets))
     return out
@@ -222,6 +228,62 @@ def _instances(assets):
         groups.append(e)
     return {"instances": sorted(nodes, key=lambda e: e["hostname"]),
             "instance_groups": sorted(groups, key=lambda e: e["name"])}
+
+
+def _cred_key(c):
+    """(name, credential type, organization) of an API credential."""
+    sf = c.get("summary_fields") or {}
+    return (c["name"], (sf.get("credential_type") or {}).get("name"), (sf.get("organization") or {}).get("name"))
+
+
+def _credentials(assets):
+    """Credentials whose secrets all come from lookups, and those lookups."""
+    refs = {c["id"]: _cred_key(c) for c in assets.get("credential_refs", [])}
+    sources = [s for s in assets.get("credential_input_sources", [])
+               if s.get("target_credential") in refs and s.get("source_credential") in refs]
+    looked_up = {}
+    for s in sources:
+        looked_up.setdefault(refs[s["target_credential"]], set()).add(s["input_field_name"])
+    creds, kept = [], set()
+    for c in assets.get("credentials", []):
+        ctype, org = c.get("credential_type") or {}, c.get("organization") or {}
+        key = (c["name"], ctype.get("name"), org.get("name"))
+        inputs = c.get("inputs") or {}
+        typed = {k for k, v in inputs.items() if v == ENCRYPTED} - looked_up.get(key, set())
+        if c["name"] in BUILTIN or not org or ctype.get("kind") == "external" or typed:
+            continue  # manual: listed at the end of the run
+        e = {"name": c["name"], "organization": org["name"], "credential_type": ctype["name"]}
+        if c.get("description"):
+            e["description"] = c["description"]
+        e["inputs"] = {k: v for k, v in inputs.items() if v != ENCRYPTED}
+        e["state"] = "present"
+        creds.append(e)
+        kept.add(key)
+    links = []
+    for s in sources:
+        target, source = refs[s["target_credential"]], refs[s["source_credential"]]
+        if target not in kept:
+            continue
+        e = {"target_credential": target[0], "target_credential_type": target[1],
+             "target_organization": target[2], "input_field_name": s["input_field_name"],
+             "source_credential": source[0], "source_credential_type": source[1]}
+        if source[2]:
+            e["source_organization"] = source[2]
+        if s.get("description"):
+            e["description"] = s["description"]
+        e["metadata"] = s.get("metadata") or {}
+        e["state"] = "present"
+        links.append(e)
+    return {"credentials": sorted(creds, key=lambda e: (e["name"], e["credential_type"], e["organization"])),
+            "credential_input_sources": sorted(links, key=lambda e: (e["target_credential"], e["input_field_name"]))}
+
+
+def aap_cac_manual_credentials(assets, data):
+    """Names of the credentials the CaC refers to but does not create."""
+    made = {(e["name"], e["credential_type"], e["organization"]) for e in data.get("credentials", [])}
+    return sorted({c["name"] for c in assets.get("credentials", [])
+                   if (c["name"], (c.get("credential_type") or {}).get("name"),
+                       (c.get("organization") or {}).get("name")) not in made})
 
 
 def _ig_links(assets, data):
@@ -380,4 +442,4 @@ def aap_cac_yaml(data):
 class FilterModule:
     def filters(self):
         return {"aap_export_to_cac": aap_export_to_cac, "aap_cac_yaml": aap_cac_yaml,
-                "aap_cac_secrets": aap_cac_secrets}
+                "aap_cac_secrets": aap_cac_secrets, "aap_cac_manual_credentials": aap_cac_manual_credentials}

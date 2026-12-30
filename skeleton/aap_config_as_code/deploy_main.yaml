@@ -52,9 +52,6 @@
         - name: Deploy instances (execution and hop nodes)
           ansible.builtin.include_role:
             name: deploy_instances
-        - name: Deploy instance groups
-          ansible.builtin.include_role:
-            name: deploy_instance_groups
         - name: Deploy credential types
           ansible.builtin.include_role:
             name: deploy_credential_types
@@ -67,13 +64,22 @@
         - name: Deploy labels
           ansible.builtin.include_role:
             name: deploy_labels
+        - name: Deploy credentials (secrets come from lookups)
+          ansible.builtin.include_role:
+            name: deploy_credentials
+        - name: Deploy credential lookups
+          ansible.builtin.include_role:
+            name: deploy_credential_input_sources
+        - name: Deploy instance groups (container groups can use a credential)
+          ansible.builtin.include_role:
+            name: deploy_instance_groups
         - name: Deploy execution environments
           ansible.builtin.include_role:
             name: deploy_execution_environments
-        - name: Set default execution environments of organizations
+        - name: Set the links of organizations (default EE, galaxy credentials, instance groups)
           ansible.builtin.include_role:
             name: deploy_organizations
-            tasks_from: default_environment.yml
+            tasks_from: links.yml
         - name: Deploy projects
           ansible.builtin.include_role:
             name: deploy_projects

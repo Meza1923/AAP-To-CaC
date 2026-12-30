@@ -35,6 +35,27 @@
             inputs:
               username: cactest
 
+        # A lookup credential (fake: nothing contacts it) and a credential with
+        # a typed secret: both stay manual.
+        - name: Manual CyberArk lookup credential
+          ansible.controller.credential:
+            name: "{{ p }}-cyberark"
+            organization: Default
+            credential_type: CyberArk Central Credential Provider Lookup
+            inputs:
+              url: https://ccp.invalid
+              app_id: cactest
+
+        - name: Manual credential with a typed secret
+          ansible.controller.credential:
+            name: "{{ p }}-typed"
+            organization: Default
+            credential_type: Machine
+            inputs:
+              username: cactest
+              password: "{{ lookup('ansible.builtin.password', '/dev/null', length=24) }}"
+          no_log: true
+
         - name: Manual notification template
           ansible.controller.notification_template:
             name: "{{ p }}-webhook"
@@ -126,6 +147,25 @@
             name: "{{ p }}-team"
             organization: "{{ p }}-org"
             description: round-trip team
+
+        - name: Credential whose password comes from CyberArk
+          ansible.controller.credential:
+            name: "{{ p }}-cyber-machine"
+            organization: "{{ p }}-org"
+            credential_type: Machine
+            description: password from CyberArk
+            inputs:
+              username: svc-cactest
+              become_method: sudo
+
+        - name: Its CyberArk lookup
+          ansible.controller.credential_input_source:
+            target_credential: "{{ p }}-cyber-machine"
+            input_field_name: password
+            source_credential: "{{ p }}-cyberark"
+            metadata:
+              object_query: Safe=CaC;Object=cactest
+              object_query_format: Exact
 
         - name: Label
           ansible.controller.label:
@@ -453,6 +493,13 @@
             organization: "{{ p }}-org"
             state: absent
 
+        - name: Credential from CyberArk (its lookup goes with it)
+          ansible.controller.credential:
+            name: "{{ p }}-cyber-machine"
+            organization: "{{ p }}-org"
+            credential_type: Machine
+            state: absent
+
         # Deleting the organization also removes its labels.
         - name: Organization
           ansible.controller.organization:
@@ -502,6 +549,16 @@
                 organization: Default
                 credential_type: Machine
                 state: absent
+
+            - name: Lookup credential and credential with a typed secret
+              ansible.controller.credential:
+                name: "{{ item.name }}"
+                organization: Default
+                credential_type: "{{ item.type }}"
+                state: absent
+              loop:
+                - {name: "{{ p }}-cyberark", type: CyberArk Central Credential Provider Lookup}
+                - {name: "{{ p }}-typed", type: Machine}
 
             - name: Notification template
               ansible.controller.notification_template:
