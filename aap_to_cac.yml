@@ -89,6 +89,46 @@
                                + (['job_templates', 'workflow_job_templates'] if 'labels' in cac_kinds else []))
                                | items2dict }}"
       block:
+        - name: Check the connection settings
+          tags: [authenticator, instance, credentials]
+          ansible.builtin.assert:
+            that:
+              - lookup('ansible.builtin.env', 'CONTROLLER_HOST') | length > 0
+              - lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') | length > 0
+            fail_msg: Set CONTROLLER_HOST and CONTROLLER_OAUTH_TOKEN (see README, Setup).
+            quiet: true
+
+        # no_log: the request holds the token.
+        - name: Check the token
+          tags: [authenticator, instance, credentials]
+          ansible.builtin.uri:
+            url: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') | regex_replace('/+$', '') }}/api/controller/v2/me/"
+            headers:
+              Authorization: "Bearer {{ lookup('ansible.builtin.env', 'CONTROLLER_OAUTH_TOKEN') }}"
+            validate_certs: "{{ lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default(true, true) | bool }}"
+          register: cac_me
+          failed_when: false
+          no_log: true
+
+        - name: Show who the token belongs to
+          tags: [authenticator, instance, credentials]
+          ansible.builtin.assert:
+            that: cac_me.status == 200
+            fail_msg: >-
+              {{ 'The token was refused (401): it is wrong, expired or deleted, or CONTROLLER_HOST is not
+              the platform gateway URL (the one of the web UI).' if cac_me.status == 401
+              else 'Cannot reach ' ~ lookup('ansible.builtin.env', 'CONTROLLER_HOST') ~ ': '
+                   ~ cac_me.msg | default('') ~ ' (for a self-signed certificate: CONTROLLER_VERIFY_SSL=false).'
+              if cac_me.status == -1
+              else 'AAP answered ' ~ cac_me.status ~ ' to ' ~ cac_me.url | default('') }}
+            success_msg: >-
+              Connected to {{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') }} as {{ cac_user.username }}
+              {{ '(superuser)' if cac_user.is_superuser else '(system auditor)' if cac_user.is_system_auditor
+                 else '(neither superuser nor auditor: the export holds only the objects this user can read)' }}.
+          vars:
+            cac_user: "{{ {'username': '?', 'is_superuser': false, 'is_system_auditor': false}
+                          | combine(cac_me.json.results[0] if cac_me.json.results | default([]) | length > 0 else {}) }}"
+
         - name: Check the kinds to export
           tags: [authenticator, instance, credentials]
           ansible.builtin.assert:
