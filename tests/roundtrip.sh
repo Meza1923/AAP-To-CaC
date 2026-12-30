@@ -14,7 +14,8 @@ ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"
   \"projects\": [\"$P-project\"], \"inventory\": [\"$P-inv\", \"$P-smart\"],
   \"inventory_sources\": [\"$P-src\"], \"job_templates\": [\"$P-jt\"],
   \"workflow_job_templates\": [\"$P-wf\"], \"schedules\": [\"$P-sched\", \"$P-src-sched\"]},
-  \"cac_export_role_definitions\": [\"$P-role\"], \"cac_export_authenticators\": [\"$P-github\"]}"
+  \"cac_export_role_definitions\": [\"$P-role\"], \"cac_export_authenticators\": [\"$P-github\"],
+  \"cac_export_instances\": [\"$P-hop.invalid\", \"$P-exec.invalid\"], \"cac_export_instance_groups\": [\"$P-ig\", \"$P-cg\"]}"
 # The test authenticator's secret (a throwaway value), for the fixtures and the apply.
 SECRET=$(head -c 18 /dev/urandom | base64)
 # How the generated playbook connects: an existing token (cac_token).

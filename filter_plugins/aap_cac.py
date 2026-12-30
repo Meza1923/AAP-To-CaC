@@ -61,8 +61,19 @@ RBAC_TYPES = {"awx.jobtemplate": "job_templates", "awx.workflowjobtemplate": "wo
               "awx.inventory": "inventories", "awx.project": "projects",
               "awx.credential": "credentials", "awx.notificationtemplate": "notification_templates",
               "awx.executionenvironment": "execution_environments",
+              "awx.instancegroup": "instance_groups",
               "shared.organization": "organizations", "shared.team": "teams"}
 RBAC_KINDS = ["role_definitions", "role_team_assignments", "role_user_assignments"]
+
+# Instances: only the execution and hop nodes (VMs registered in AAP); control
+# and hybrid nodes belong to the installer or the operator. No "state": the
+# instance module has none (a node is removed with node_state: deprovisioning).
+INSTANCE_FIELDS = ["node_type", "listener_port", "enabled", "managed_by_policy",
+                   "capacity_adjustment", "peers_from_control_nodes"]
+IG_FIELDS = ["is_container_group", "credential", "pod_spec_override", "max_concurrent_jobs",
+             "max_forks", "policy_instance_minimum", "policy_instance_percentage",
+             "policy_instance_list"]
+IG_BUILTIN = {"controlplane", "default"}
 
 # Gateway authenticators (ansible.platform). The built-in local one is not
 # generated; maps on it are. CALLBACK_URL is computed by the gateway (host + slug).
@@ -176,10 +187,53 @@ def aap_export_to_cac(assets, exclude=""):
               for o in assets.get(key, []) for lbl in o.get("related", {}).get("labels", [])}
     data["labels"] = [{"name": n, "state": "present", "organization": org}
                       for n, org in sorted(labels, key=str)]
-    out = {kind: data[kind] for kind, _, _ in KINDS}  # deploy order
+    _ig_links(assets, data)
+    out = _instances(assets)  # deploy order: the nodes and their groups first
+    out.update({kind: data[kind] for kind, _, _ in KINDS})
     out.update(_rbac(assets, out))
     out.update(_authenticators(assets))
     return out
+
+
+def _instances(assets):
+    """Execution and hop nodes, peers by receptor address, and instance groups."""
+    addresses = {a["id"]: a["address"] for a in assets.get("receptor_addresses", [])}
+    nodes = []
+    for i in assets.get("instances", []):
+        if i.get("node_type") not in ("execution", "hop") or i.get("node_state") == "deprovisioning":
+            continue
+        e = {"hostname": i["hostname"]}
+        for f in INSTANCE_FIELDS:
+            v = float(i[f]) if f == "capacity_adjustment" and i.get(f) is not None else i.get(f)
+            if v not in (None, ""):
+                e[f] = v
+        e["peers"] = sorted(addresses.get(p, str(p)) for p in i.get("peers") or [])  # [] removes extra peers
+        nodes.append(e)
+    groups = []
+    for g in assets.get("instance_groups", []):
+        if g["name"] in IG_BUILTIN:
+            continue
+        e = {"name": g["name"]}
+        for f in IG_FIELDS:
+            v = ((g.get("summary_fields") or {}).get("credential") or {}).get("name") if f == "credential" else g.get(f)
+            if v not in (None, "", []):
+                e[f] = v
+        e["state"] = "present"
+        groups.append(e)
+    return {"instances": sorted(nodes, key=lambda e: e["hostname"]),
+            "instance_groups": sorted(groups, key=lambda e: e["name"])}
+
+
+def _ig_links(assets, data):
+    """Adds the instance groups (in order) to the objects that name some."""
+    links = assets.get("instance_group_links", {})
+    for kind in ("organizations", "inventories", "job_templates", "schedules"):
+        by_key = {(o["name"], o.get("unified_job_template") if kind == "schedules" else o.get("organization")):
+                  o["instance_groups"] for o in links.get(kind, [])}
+        for e in data.get(kind, []):
+            key = (e["name"], e.get("unified_job_template") if kind == "schedules" else e.get("organization"))
+            if by_key.get(key):
+                e["instance_groups"] = by_key[key]
 
 
 def _secret_ref(name, path):
@@ -244,7 +298,7 @@ def _rbac(assets, data):
     """Custom roles and role assignments, by name. An assignment is kept when
     the CaC manages its object (or refers to it by name: credentials,
     notification templates, the Default organization), and, for a team, the team."""
-    managed = {(kind, e["name"], e.get("organization")) for kind, es in data.items() for e in es}
+    managed = {(kind, e["name"], e.get("organization")) for kind, es in data.items() for e in es if "name" in e}
     managed |= {(key, o["name"], _org(o)) for key in ("credentials", "notification_templates")
                 for o in assets.get(key, []) if o["name"] not in BUILTIN}
     managed.add(("organizations", "Default", None))  # every AAP has it: roles on it are kept
