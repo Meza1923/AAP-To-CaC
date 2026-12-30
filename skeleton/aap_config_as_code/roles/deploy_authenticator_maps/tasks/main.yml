@@ -1,8 +1,8 @@
 ---
-# Makes the gateway match the entries in vars/main.yml: each entry holds the
-# module options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes the gateway match the entries in vars/main.yml (module options). Fields
+# an entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 - name: Ensure AAP authenticator maps are configured
-  ansible.platform.authenticator_map: "{{ item }}"
+  ansible.platform.authenticator_map: "{{ controller_authenticator_maps_defaults | combine(item) }}"
   loop: "{{ controller_authenticator_maps }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.authenticator }} / {{ item.name }}"
+    label: "{{ item.state | default(controller_authenticator_maps_defaults.state) }}: {{ item.authenticator }} / {{ item.name }}"

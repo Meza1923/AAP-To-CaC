@@ -5,7 +5,7 @@
 # remove one, set node_state: deprovisioning in its entry.
 # Two passes: a peer must exist before a node can connect to it.
 - name: Ensure AAP instances are registered
-  ansible.controller.instance: "{{ item | dict2items | rejectattr('key', 'eq', 'peers') | items2dict }}"
+  ansible.controller.instance: "{{ controller_instances_defaults | combine(item) | dict2items | rejectattr('key', 'eq', 'peers') | items2dict }}"
   loop: "{{ controller_instances }}"
   loop_control:
     label: "{{ item.hostname }}"

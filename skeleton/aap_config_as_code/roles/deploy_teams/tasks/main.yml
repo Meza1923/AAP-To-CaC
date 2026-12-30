@@ -1,8 +1,8 @@
 ---
-# Makes AAP match the entries in vars/main.yml: each entry holds the module
-# options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes AAP match the entries in vars/main.yml (module options). Fields an
+# entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 - name: Ensure AAP teams are configured
-  ansible.controller.team: "{{ item }}"
+  ansible.controller.team: "{{ controller_teams_defaults | combine(item) }}"
   loop: "{{ controller_teams }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.name }}"
+    label: "{{ item.state | default(controller_teams_defaults.state) }}: {{ item.name }}"

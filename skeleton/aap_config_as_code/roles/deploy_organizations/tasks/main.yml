@@ -1,10 +1,10 @@
 ---
-# Makes AAP match the entries in vars/main.yml: each entry holds the module
-# options, passed as they are. Unlisted objects and fields stay unchanged.
+# Makes AAP match the entries in vars/main.yml (module options). Fields an
+# entry leaves out come from defaults/main.yml. Unlisted objects stay unchanged.
 # The links to other kinds are left out here: links.yml sets them once the
 # execution environments, credentials and instance groups exist.
 - name: Ensure AAP organizations are configured
-  ansible.controller.organization: "{{ item | combine({'default_environment': omit, 'galaxy_credentials': omit, 'instance_groups': omit}) }}"
+  ansible.controller.organization: "{{ controller_organizations_defaults | combine(item, {'default_environment': omit, 'galaxy_credentials': omit, 'instance_groups': omit}) }}"
   loop: "{{ controller_organizations }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.name }}"
+    label: "{{ item.state | default(controller_organizations_defaults.state) }}: {{ item.name }}"

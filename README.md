@@ -98,21 +98,53 @@ user role assignments, and the authenticator secrets the CaC needs at run time.
 | File | What it is |
 |---|---|
 | `aap_to_cac.yml` | The playbook: export to `export/aap_export.json`, then write the output. |
-| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` and `aap_cac_manual_credentials` list what stays manual. |
+| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_without_defaults` leaves out the fields equal to the role's defaults, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` and `aap_cac_manual_credentials` list what stays manual. |
 | `ansible.cfg` | Loads the filters from `filter_plugins/`. |
 | `ansible-navigator.yml` | The execution environment and settings for `ansible-navigator run`. |
-| `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml` and one small task file per kind. |
+| `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml`, and one small task file and one defaults file per kind. |
 | `tests/` | Round-trip test on a live AAP. |
 
 Only the `roles/deploy_<kind>/vars/main.yml` files are generated. Each entry
-holds the options of its module, and the task passes the entry to the module
-as is. All fields are kept, including those equal to AAP defaults, so a run
-also undoes manual changes. Kinds, in deploy order: instances, credential
+holds the options of its module; fields equal to the role's defaults are left
+out (see [Defaults](#defaults)). Kinds, in deploy order: instances, credential
 types, organizations, teams, labels, credentials, credential lookups, instance
 groups, execution environments, projects, inventories,
 inventory sources, job templates, workflow job templates (with their nodes),
 schedules, custom role definitions, team role assignments, user role
 assignments, authenticators, authenticator maps.
+
+### Defaults
+
+`roles/deploy_<kind>/defaults/main.yml` holds the values an entry gets when it
+does not set the field itself: `state: present`, and for the simple flags and
+numbers the default of AAP (`forks: 0`, `ask_limit_on_launch: false`...). So an
+entry lists only what is special about the object:
+
+```yaml
+controller_job_templates:
+  - name: deploy-web
+    organization: CaC
+    project: web
+    playbook: deploy.yml
+    inventory: prod
+  - name: old-app
+    organization: CaC
+    state: absent         # the entry wins over the defaults
+```
+
+The defaults are sent to AAP on every run, so a manual change of such a field
+is undone too. References to other objects (inventory, project...) and fields
+that depend on another one (`scm_*`, `source`...) have no default: they are
+always in the entry.
+
+- To change a default, edit it in `skeleton/`, then run the transform again: it
+  writes the fields that now differ into the entries, so the existing objects
+  keep their values. An edit in `output/` changes every object that leaves
+  the field out, and the next transform overwrites it.
+- Add only fields that every object of the kind has a value for: an object
+  without one would get the default.
+- `-e controller_<kind>_defaults=...` replaces the whole dictionary, it does
+  not merge: give all its fields.
 
 ### Role assignments (RBAC)
 
@@ -133,7 +165,6 @@ controller_role_team_assignments:
     object_type: job_templates
     object_name: deploy-web
     object_organization: CaC
-    state: present
 ```
 
 At run time the CaC looks up the IDs the modules need with the
@@ -155,7 +186,6 @@ controller_credentials:
     credential_type: Machine
     inputs:
       username: svc-ansible
-    state: present
 
 controller_credential_input_sources:
   - target_credential: linux-ssh
@@ -168,7 +198,6 @@ controller_credential_input_sources:
     metadata:
       object_query: Safe=Linux;Object=svc-ansible
       object_query_format: Exact
-    state: present
 ```
 
 These stay manual (the run lists them): the lookup credentials themselves
@@ -201,10 +230,6 @@ with `ansible.controller.instance` and `ansible.controller.instance_group`.
 controller_instances:
   - hostname: exec1.dmz.example.com
     node_type: execution
-    enabled: true
-    managed_by_policy: true
-    capacity_adjustment: 1.0
-    peers_from_control_nodes: false
     peers: [hop1.dmz.example.com]
 ```
 
@@ -235,7 +260,6 @@ controller_authenticators:
       SERVER_URI: [ldaps://ldap.example.com]
       BIND_DN: cn=aap,ou=svc,dc=example,dc=com
       BIND_PASSWORD: '{{ cac_authenticator_secrets[''corp-ldap''][''BIND_PASSWORD''] }}'
-    state: present
 ```
 
 `CALLBACK_URL` is left out: the gateway computes it from its own URL and the slug.
@@ -300,7 +324,7 @@ idempotent.
 
 `tests/roundtrip.sh` uses only objects named `cactest-a2c-*`: it creates them,
 exports and transforms them, deletes them, rebuilds them from the generated
-CaC, applies again, undoes a manual change, exports again, and checks that
+CaC, applies again, undoes manual changes (also of a field left to the defaults), exports again, and checks that
 both outputs are identical. Then it deletes the test objects (`KEEP=1` keeps
 them). Logs: `tests/work/<step>.log`.
 

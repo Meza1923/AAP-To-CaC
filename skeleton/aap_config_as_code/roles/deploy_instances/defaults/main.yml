@@ -1,0 +1,7 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_instances_defaults:  # noqa: var-naming[no-role-prefix]
+  enabled: true
+  managed_by_policy: true
+  capacity_adjustment: 1.0
+  peers_from_control_nodes: false

@@ -7,10 +7,10 @@
     team: "{{ lookup('ansible.controller.controller_api', 'teams', query_params={'name': item.team, 'organization__name': item.team_organization}, **cac_lookup) }}"
     role_definition: "{{ item.role_definition }}"
     object_id: "{{ lookup('ansible.controller.controller_api', item.object_type, query_params=cac_object, **cac_lookup) }}"
-    state: "{{ item.state }}"
+    state: "{{ item.state | default(controller_role_team_assignments_defaults.state) }}"
   vars:
     cac_object: "{{ {'name': item.object_name} | combine({'organization__name': item.object_organization}
                     if item.object_organization is defined else {}) }}"
   loop: "{{ controller_role_team_assignments }}"
   loop_control:
-    label: "{{ item.state }}: {{ item.team }} is {{ item.role_definition }} on {{ item.object_type }} {{ item.object_name }}"
+    label: "{{ item.state | default(controller_role_team_assignments_defaults.state) }}: {{ item.team }} is {{ item.role_definition }} on {{ item.object_type }} {{ item.object_name }}"

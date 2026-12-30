@@ -43,14 +43,14 @@ echo "== 5. apply A again";             apply
 echo "   tasks that changed (expected: the workflow with an approval node, and the"
 echo "   authenticator, whose secret the module cannot compare):"
 awk '/^TASK/ {t=$0} /changed: \[/ && t {sub(/ \**$/, "", t); print "   " t; t=""}' "$W/$N.log"
-echo "== 6. drift: change a description by hand, apply A"
+echo "== 6. drift: change a description and a field left to the defaults by hand, apply A"
 cat >"$W/drift.yml" <<PB
 - name: Drift
   hosts: localhost
   gather_facts: false
   tasks:
-    - name: Change the job template description
-      ansible.controller.job_template: {name: $P-jt, organization: $P-org, description: DRIFT}
+    - name: Change the job template description and timeout
+      ansible.controller.job_template: {name: $P-jt, organization: $P-org, description: DRIFT, timeout: 77}
 PB
 run "$W/drift.yml"
 apply

@@ -9,7 +9,7 @@
     source_credential: "{{ lookup('ansible.controller.controller_api', 'credentials', query_params=cac_source, **cac_lookup) }}"
     metadata: "{{ item.metadata }}"
     description: "{{ item.description | default(omit) }}"
-    state: "{{ item.state }}"
+    state: "{{ item.state | default(controller_credential_input_sources_defaults.state) }}"
   vars:
     cac_target:
       name: "{{ item.target_credential }}"

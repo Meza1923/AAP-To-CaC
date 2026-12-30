@@ -269,7 +269,7 @@
         cac_assets: "{{ lookup('ansible.builtin.file', cac_export_file) | from_json }}"
         cac_data: "{{ cac_assets | aap_export_to_cac(cac_exclude_regex) }}"
       block:
-        - name: Copy the skeleton (playbook and task files)
+        - name: Copy the skeleton (playbook, task files and defaults)
           ansible.builtin.copy:
             src: skeleton/aap_config_as_code
             dest: "{{ cac_output_dir }}/"
@@ -288,10 +288,13 @@
               ---
               # Generated from an AAP export. Names must match the objects in AAP exactly.
               # yamllint disable rule:line-length
-              {{ {'controller_' ~ item.key: item.value} | aap_cac_yaml
+              {{ {'controller_' ~ item.key: item.value | aap_cac_without_defaults(cac_defaults)} | aap_cac_yaml
                  | regex_replace('^(controller_\w+:.*)', '\1  # noqa: var-naming[no-role-prefix]') }}
             dest: "{{ cac_output_dir }}/aap_config_as_code/roles/deploy_{{ item.key }}/vars/main.yml"
             mode: "0644"
+          vars:  # the role's defaults: an entry lists only the fields that differ
+            cac_defaults: "{{ (lookup('ansible.builtin.file', 'skeleton/aap_config_as_code/roles/deploy_' ~ item.key ~ '/defaults/main.yml')
+                               | from_yaml)['controller_' ~ item.key ~ '_defaults'] }}"
           loop: "{{ cac_data | dict2items }}"
           loop_control:
             label: "{{ item.key }}: {{ item.value | length }}"

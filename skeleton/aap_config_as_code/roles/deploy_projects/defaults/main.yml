@@ -1,0 +1,6 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_projects_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
+  allow_override: false
+  timeout: 0

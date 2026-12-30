@@ -1,0 +1,4 @@
+---
+# Used for every entry in vars/main.yml that does not set the field itself.
+controller_role_definitions_defaults:  # noqa: var-naming[no-role-prefix]
+  state: present
