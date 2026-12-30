@@ -48,7 +48,13 @@ matches your AAP.
 ansible-navigator run aap_to_cac.yml                    # export (~5 min) + transform
 ansible-navigator run aap_to_cac.yml --tags export      # export only: refresh export/aap_export.json
 ansible-navigator run aap_to_cac.yml --tags transform   # transform only: rebuild output/ from the last export
+ansible-navigator run aap_to_cac.yml --tags authenticator   # only the gateway authenticators and their maps (~30 s)
 ```
+
+`--tags authenticator` exports the authenticators and their maps, keeps the
+rest of the last export, and rebuilds `output/` (a full export must exist).
+Use it alone: with other tags the run is a normal full one. `--skip-tags` is
+not supported; leave kinds out with `cac_export_kinds` instead.
 
 **Export only some kinds** to save time. The other kinds keep their data from
 the last export, so the output is still complete (a full export must exist):
@@ -59,8 +65,8 @@ ansible-navigator run aap_to_cac.yml -e '{"cac_export_kinds": ["job_templates", 
 ```
 
 Kind names are those of `roles/deploy_<kind>` (`organizations`, `teams`,
-`job_templates`, `role_team_assignments`...), plus `credentials` and
-`notification_templates`. `labels` re-exports the job and workflow templates
+`job_templates`, `role_team_assignments`, `authenticators`,
+`authenticator_maps`...), plus `credentials` and `notification_templates`. `labels` re-exports the job and workflow templates
 they come from. A wrong name stops the run and lists the valid ones.
 
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
@@ -75,14 +81,15 @@ project such a name, or set another regex, e.g. `-e cac_exclude_regex='^cac-'`;
 `-e cac_exclude_regex=` keeps everything.
 
 At the end the playbook lists the credentials and notification templates the
-CaC refers to: create them by hand before running the CaC.
+CaC refers to (create them by hand before running the CaC), the users of the
+user role assignments, and the authenticator secrets the CaC needs at run time.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `aap_to_cac.yml` | The playbook: export to `export/aap_export.json`, then write the output. |
-| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML. |
+| `filter_plugins/aap_cac.py` | Python filters the playbook calls: `aap_export_to_cac` turns the export into the data of the vars files, `aap_cac_yaml` writes it as YAML, `aap_cac_secrets` lists the authenticator secrets. |
 | `ansible.cfg` | Loads the filters from `filter_plugins/`. |
 | `ansible-navigator.yml` | The execution environment and settings for `ansible-navigator run`. |
 | `skeleton/aap_config_as_code/` | Copied as is: `deploy_main.yaml`, `controller_vars.yml`, and one small task file per kind. |
@@ -94,7 +101,8 @@ as is. All fields are kept, including those equal to AAP defaults, so a run
 also undoes manual changes. Kinds, in deploy order: credential types,
 organizations, teams, labels, execution environments, projects, inventories,
 inventory sources, job templates, workflow job templates (with their nodes),
-schedules, custom role definitions, team role assignments, user role assignments.
+schedules, custom role definitions, team role assignments, user role
+assignments, authenticators, authenticator maps.
 
 ### Role assignments (RBAC)
 
@@ -124,6 +132,32 @@ At run time the CaC looks up the IDs the modules need with the
 (default `all`, or a list of names) selects the custom roles to export.
 Removing an entry does not revoke the role: set `state: absent`.
 
+### Authenticators (gateway)
+
+The playbook reads the gateway's authenticators and authenticator maps, and the
+CaC applies them with `ansible.platform.authenticator` and
+`ansible.platform.authenticator_map`. `cac_export_authenticators` (default
+`all`, or a list of names) selects the authenticators; their maps come with
+them. Maps name their authenticator, organization, team and role by name.
+
+The API never returns secrets (LDAP `BIND_PASSWORD`, OIDC/GitHub `SECRET`, SAML
+`SP_PRIVATE_KEY`...): it shows `$encrypted$`. Each one becomes a reference to a
+variable you give at run time, so Git never holds a secret:
+
+```yaml
+controller_authenticators:
+  - name: corp-ldap
+    type: ansible_base.authentication.authenticator_plugins.ldap
+    slug: 3f6c...           # kept: the SSO callback URL contains it
+    configuration:
+      SERVER_URI: [ldaps://ldap.example.com]
+      BIND_DN: cn=aap,ou=svc,dc=example,dc=com
+      BIND_PASSWORD: '{{ cac_authenticator_secrets[''corp-ldap''][''BIND_PASSWORD''] }}'
+    state: present
+```
+
+`CALLBACK_URL` is left out: the gateway computes it from its own URL and the slug.
+
 ## Not generated
 
 - **Credentials and notification templates**: they hold secrets. The CaC refers
@@ -132,7 +166,11 @@ Removing an entry does not revoke the role: set `state: absent`.
 - **Users, hosts and groups**: out of scope. User role assignments refer to
   users by name: they must exist in AAP first (the playbook lists them).
 - **Built-in objects**: `Default` organization, `Demo *` objects, built-in
-  execution environments, system job schedules, sources of constructed inventories.
+  execution environments, system job schedules, sources of constructed
+  inventories, the local (database) authenticator. Maps on the local
+  authenticator are generated.
+- **Global role assignments** (e.g. `Platform Auditor`): they have no object
+  and belong to the gateway.
 
 Also check by hand: constructed inventories (export has no input inventories),
 inventory labels (the module has no option for them), and any variables that
@@ -152,9 +190,22 @@ ansible-navigator run output/aap_config_as_code/deploy_main.yaml \
 Without `cac_token`, it logs in with `aap_username` and `aap_password` (what
 the AAP credential of the job template gives) and uses a temporary token.
 
+If an authenticator has secrets, give them as `cac_authenticator_secrets`,
+`{authenticator name: {configuration key: value}}`; the export run lists the
+ones needed. In AAP, a custom credential type can inject it as an extra var;
+outside AAP, e.g. from an Ansible Vault file: `-e @secrets.vault.yml --ask-vault-pass`.
+
+```yaml
+cac_authenticator_secrets:
+  corp-ldap:
+    BIND_PASSWORD: <the bind password>
+```
+
 The CaC only creates and updates; it deletes an object only when its entry
 says `state: absent`. A workflow with an approval node reports `changed` on
-every run (a quirk of the module); all other objects are idempotent.
+every run (a quirk of the module), and so does an authenticator with a secret
+(the module cannot read the secret back to compare); all other objects are
+idempotent.
 
 ## Test
 

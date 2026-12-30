@@ -64,6 +64,15 @@ RBAC_TYPES = {"awx.jobtemplate": "job_templates", "awx.workflowjobtemplate": "wo
               "shared.organization": "organizations", "shared.team": "teams"}
 RBAC_KINDS = ["role_definitions", "role_team_assignments", "role_user_assignments"]
 
+# Gateway authenticators (ansible.platform). The built-in local one is not
+# generated; maps on it are. CALLBACK_URL is computed by the gateway (host + slug).
+AUTH_FIELDS = ["type", "slug", "enabled", "create_objects", "remove_users", "order",
+               "auto_migrate_users_to", "configuration"]
+MAP_FIELDS = ["authenticator", "map_type", "organization", "team", "role", "revoke",
+              "triggers", "order"]
+AUTH_BUILTIN = "ansible_base.authentication.authenticator_plugins.local"
+ENCRYPTED = "$encrypted$"
+
 # Objects every AAP has: not generated.
 BUILTIN = {"Default", "Demo Project", "Demo Inventory", "Demo Job Template", "Demo Credential",
            "Default execution environment", "Minimal execution environment",
@@ -169,7 +178,66 @@ def aap_export_to_cac(assets, exclude=""):
                       for n, org in sorted(labels, key=str)]
     out = {kind: data[kind] for kind, _, _ in KINDS}  # deploy order
     out.update(_rbac(assets, out))
+    out.update(_authenticators(assets))
     return out
+
+
+def _secret_ref(name, path):
+    """A secret the export hides: a reference to a variable given at deploy time."""
+    keys = "".join("['%s']" % k.replace("\\", "\\\\").replace("'", "\\'") for k in [name] + path)
+    return "{{ cac_authenticator_secrets%s }}" % keys
+
+
+def _hide(name, value, path=()):
+    if value == ENCRYPTED:
+        return _secret_ref(name, list(path))
+    if isinstance(value, dict):
+        return {k: _hide(name, v, path + (k,)) for k, v in value.items()}
+    return value
+
+
+def _authenticators(assets):
+    """Authenticators and their maps, by name. Secrets become references."""
+    names = {a["id"]: a["name"] for a in assets.get("authenticators", [])}
+    auths = []
+    for a in assets.get("authenticators", []):
+        if a["type"] == AUTH_BUILTIN:
+            continue
+        e = {"name": a["name"]}
+        for f in AUTH_FIELDS:
+            v = a.get(f)
+            if f == "auto_migrate_users_to":
+                v = names.get(v)
+            elif f == "configuration":
+                v = _hide(a["name"], {k: x for k, x in (v or {}).items() if k != "CALLBACK_URL"})
+            if v not in (None, "", [], {}):
+                e[f] = v
+        e["state"] = "present"
+        auths.append(e)
+    maps = []
+    for m in assets.get("authenticator_maps", []):
+        e = {"name": m["name"]}
+        for f in MAP_FIELDS:
+            v = m["summary_fields"]["authenticator"]["name"] if f == "authenticator" else m.get(f)
+            if v not in (None, ""):
+                e[f] = v
+        e["state"] = "present"
+        maps.append(e)
+    return {"authenticators": sorted(auths, key=lambda e: e["name"]),
+            "authenticator_maps": sorted(maps, key=lambda e: (e["authenticator"], e.get("order", 0), e["name"]))}
+
+
+def aap_cac_secrets(assets):
+    """{authenticator: [secret keys]}: what the CaC needs in cac_authenticator_secrets."""
+    def walk(value, path=()):
+        if value == ENCRYPTED:
+            yield ".".join(path)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                yield from walk(v, path + (k,))
+    return {a["name"]: list(walk(a.get("configuration") or {}))
+            for a in assets.get("authenticators", [])
+            if a["type"] != AUTH_BUILTIN and list(walk(a.get("configuration") or {}))}
 
 
 def _rbac(assets, data):
@@ -226,6 +294,21 @@ def _str(dumper, s):
 _Dumper.add_representer(str, _str)
 
 
+class _Ref(str):
+    """A secret reference made by this transform: Ansible renders it at deploy."""
+
+
+_Dumper.add_representer(_Ref, lambda dumper, s: dumper.represent_scalar("tag:yaml.org,2002:str", s))
+
+
+def _refs(name, value, path=()):
+    """Marks the strings that are exactly the reference to their own secret,
+    so that no exported value can read another secret at deploy time."""
+    if isinstance(value, dict):
+        return {k: _refs(name, v, path + (k,)) for k, v in value.items()}
+    return _Ref(value) if path and value == _secret_ref(name, list(path)) else value
+
+
 def aap_cac_yaml(data):
     def plain(x):  # Ansible's own string and dict types -> plain Python
         if isinstance(x, dict):
@@ -233,9 +316,14 @@ def aap_cac_yaml(data):
         if isinstance(x, list):
             return [plain(v) for v in x]
         return str.__str__(x) if isinstance(x, str) else x
-    return yaml.dump(plain(data), Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=10000)
+    data = plain(data)
+    for e in data.get("controller_authenticators") or []:
+        if "configuration" in e:
+            e["configuration"] = _refs(e["name"], e["configuration"])
+    return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=10000)
 
 
 class FilterModule:
     def filters(self):
-        return {"aap_export_to_cac": aap_export_to_cac, "aap_cac_yaml": aap_cac_yaml}
+        return {"aap_export_to_cac": aap_export_to_cac, "aap_cac_yaml": aap_cac_yaml,
+                "aap_cac_secrets": aap_cac_secrets}

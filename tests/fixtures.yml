@@ -3,7 +3,8 @@
 # (cac_fixture_state=absent) a set of cactest-a2c-* objects covering every kind
 # the transform generates, plus the manual objects they refer to.
 # Connection: CONTROLLER_HOST, CONTROLLER_OAUTH_TOKEN,
-# CONTROLLER_VERIFY_SSL in the environment.
+# CONTROLLER_VERIFY_SSL in the environment. The authenticator secret comes from
+# cac_test_auth_secret (tests/roundtrip.sh passes it).
 - name: Round-trip test fixtures
   hosts: localhost
   connection: local
@@ -15,6 +16,11 @@
     cac_git_url: https://github.com/ansible/test-playbooks.git
     # Turns a name into the ID the role assignment modules need.
     cac_id: {expect_one: true, return_ids: true}
+  module_defaults:  # ansible.platform reads other variables: map ours
+    group/ansible.platform.gateway:
+      aap_hostname: "{{ lookup('env', 'CONTROLLER_HOST') }}"
+      aap_token: "{{ lookup('env', 'CONTROLLER_OAUTH_TOKEN') }}"
+      aap_validate_certs: "{{ lookup('env', 'CONTROLLER_VERIFY_SSL') | default(true, true) | bool }}"
 
   tasks:
     - name: Create the fixtures
@@ -300,9 +306,63 @@
                query: {name: "{{ p }}-wf", organization__name: "{{ p }}-org"}}
             - {role: Credential Use, type: credentials, query: {name: "{{ p }}-machine", organization__name: Default}}
 
+        # Disabled: it must not change how anyone logs in.
+        - name: Authenticator (gateway)
+          ansible.platform.authenticator:
+            name: "{{ p }}-github"
+            type: ansible_base.authentication.authenticator_plugins.github
+            enabled: false
+            create_objects: true
+            remove_users: false
+            order: 50
+            configuration:
+              KEY: cactest-client-id
+              SECRET: "{{ cac_test_auth_secret | default(lookup('ansible.builtin.password', '/dev/null', length=24)) }}"
+          no_log: true
+
+        # The team and the organization reach the gateway a few seconds after
+        # they are created in the controller: retry.
+        - name: Authenticator maps, one per map type
+          ansible.platform.authenticator_map:
+            name: "{{ item.name }}"
+            authenticator: "{{ p }}-github"
+            map_type: "{{ item.map_type }}"
+            team: "{{ item.team | default(omit) }}"
+            organization: "{{ item.organization | default(omit) }}"
+            role: "{{ item.role | default(omit) }}"
+            revoke: "{{ item.revoke | default(false) }}"
+            triggers: "{{ item.triggers }}"
+            order: "{{ item.order }}"
+          loop:
+            - {name: "{{ p }}-allow", map_type: allow, triggers: {always: {}}, order: 1}
+            - {name: "{{ p }}-superuser", map_type: is_superuser, triggers: {never: {}}, order: 2}
+            - name: "{{ p }}-org-map"
+              map_type: organization
+              organization: "{{ p }}-org"
+              role: Organization Member
+              triggers: {groups: {has_or: [cactest-users]}}
+              order: 3
+            - name: "{{ p }}-team-map"
+              map_type: team
+              team: "{{ p }}-team"
+              organization: "{{ p }}-org"
+              role: Team Member
+              revoke: true
+              triggers: {attributes: {join_condition: or, login: {in: [cactest]}}}
+              order: 4
+          register: cac_map
+          until: cac_map is succeeded
+          retries: 5
+          delay: 3
+
     - name: Delete the fixtures, dependents first
       when: cac_fixture_state == 'absent'
       block:
+        - name: Authenticator (its maps go with it)
+          ansible.platform.authenticator:
+            name: "{{ p }}-github"
+            state: absent
+
         - name: Schedules
           ansible.controller.schedule:
             name: "{{ item }}"
