@@ -50,6 +50,49 @@
               password: ""
 
         # Objects CaC manages.
+        # Fake VMs: nothing connects to them, so AAP shows them unavailable.
+        - name: Hop node and execution node behind it
+          ansible.controller.instance:
+            hostname: "{{ item.hostname }}"
+            node_type: "{{ item.node_type }}"
+            listener_port: "{{ item.listener_port | default(omit) }}"
+            peers: "{{ item.peers }}"
+            peers_from_control_nodes: false
+            enabled: false
+            managed_by_policy: "{{ item.managed_by_policy }}"
+            capacity_adjustment: "{{ item.capacity_adjustment }}"
+          loop:
+            - {hostname: "{{ p }}-hop.invalid", node_type: hop, listener_port: 27199, peers: [],
+               managed_by_policy: true, capacity_adjustment: 1}
+            - {hostname: "{{ p }}-exec.invalid", node_type: execution, peers: ["{{ p }}-hop.invalid"],
+               managed_by_policy: false, capacity_adjustment: 0.5}
+
+        - name: Instance group with a pinned node
+          ansible.controller.instance_group:
+            name: "{{ p }}-ig"
+            policy_instance_list: ["{{ p }}-exec.invalid"]
+            policy_instance_minimum: 0
+            policy_instance_percentage: 0
+            max_forks: 10
+            max_concurrent_jobs: 2
+
+        - name: Container group
+          ansible.controller.instance_group:
+            name: "{{ p }}-cg"
+            is_container_group: true
+            pod_spec_override: |
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                namespace: aap
+              spec:
+                serviceAccountName: default
+                automountServiceAccountToken: false
+                containers:
+                  - image: quay.io/ansible/creator-ee:latest
+                    name: worker
+                    args: [ansible-runner, worker, --private-data-dir=/runner]
+
         - name: Credential type
           ansible.controller.credential_type:
             name: "{{ p }}-ctype"
@@ -74,6 +117,7 @@
             name: "{{ p }}-org"
             description: round-trip org
             max_hosts: 50
+            instance_groups: ["{{ p }}-ig"]
             notification_templates_error:
               - "{{ p }}-webhook"
 
@@ -122,6 +166,7 @@
             name: "{{ p }}-inv"
             organization: "{{ p }}-org"
             description: round-trip inventory
+            instance_groups: ["{{ p }}-cg"]
             variables:
               a: 1
               nested:
@@ -153,6 +198,7 @@
             name: "{{ p }}-jt"
             organization: "{{ p }}-org"
             description: round-trip job template
+            instance_groups: ["{{ p }}-cg", "{{ p }}-ig"]  # order matters
             inventory: "{{ p }}-inv"
             project: "{{ p }}-project"
             playbook: debug.yml
@@ -263,6 +309,7 @@
               s_text: from-schedule
               s_pick: b
             description: round-trip schedule
+            instance_groups: ["{{ p }}-ig"]
 
         - name: Schedule on the inventory source
           ansible.controller.schedule:
@@ -295,6 +342,7 @@
             - {role: "{{ p }}-role", type: job_templates, query: {name: "{{ p }}-jt", organization__name: "{{ p }}-org"}}
             - {role: Project Use, type: projects, query: {name: "{{ p }}-project", organization__name: "{{ p }}-org"}}
             - {role: Organization Audit, type: organizations, query: {name: "{{ p }}-org"}}
+            - {role: InstanceGroup Use, type: instance_groups, query: {name: "{{ p }}-ig"}}
 
         - name: User role assignments (a workflow, a manual credential)
           ansible.controller.role_user_assignment:
@@ -416,6 +464,26 @@
             name: "{{ p }}-ctype"
             kind: cloud
             state: absent
+
+        - name: Instance groups
+          ansible.controller.instance_group:
+            name: "{{ item }}"
+            state: absent
+          loop: ["{{ p }}-ig", "{{ p }}-cg"]
+
+        # A node cannot be deleted: deprovisioned, AAP removes it (it never connected).
+        - name: Nodes
+          ansible.controller.instance:
+            hostname: "{{ item }}"
+            node_state: deprovisioning
+          loop: ["{{ p }}-exec.invalid", "{{ p }}-hop.invalid"]
+
+        - name: Wait until AAP has removed the nodes
+          ansible.builtin.debug:
+            msg: waiting
+          until: "query('ansible.controller.controller_api', 'instances', query_params={'hostname__startswith': p}) | length == 0"
+          retries: 20
+          delay: 3
 
         # Its assignments went with the job template and the team.
         - name: Custom role definition

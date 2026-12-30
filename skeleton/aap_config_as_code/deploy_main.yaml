@@ -49,6 +49,12 @@
 
     - name: Apply the configuration, in dependency order
       block:
+        - name: Deploy instances (execution and hop nodes)
+          ansible.builtin.include_role:
+            name: deploy_instances
+        - name: Deploy instance groups
+          ansible.builtin.include_role:
+            name: deploy_instance_groups
         - name: Deploy credential types
           ansible.builtin.include_role:
             name: deploy_credential_types

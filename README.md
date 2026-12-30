@@ -49,11 +49,15 @@ ansible-navigator run aap_to_cac.yml                    # export (~5 min) + tran
 ansible-navigator run aap_to_cac.yml --tags export      # export only: refresh export/aap_export.json
 ansible-navigator run aap_to_cac.yml --tags transform   # transform only: rebuild output/ from the last export
 ansible-navigator run aap_to_cac.yml --tags authenticator   # only the gateway authenticators and their maps (~30 s)
+ansible-navigator run aap_to_cac.yml --tags instance        # only the instances, instance groups and their links
 ```
 
 `--tags authenticator` exports the authenticators and their maps, keeps the
 rest of the last export, and rebuilds `output/` (a full export must exist).
-Use it alone: with other tags the run is a normal full one. `--skip-tags` is
+`--tags instance` does the same for the instances and instance groups, and the
+instance groups set on organizations, inventories, job templates and
+schedules. Both tags can go together (`--tags authenticator,instance`); with
+any other tag the run is a normal full one. `--skip-tags` is
 not supported; leave kinds out with `cac_export_kinds` instead.
 
 **Export only some kinds** to save time. The other kinds keep their data from
@@ -65,8 +69,8 @@ ansible-navigator run aap_to_cac.yml -e '{"cac_export_kinds": ["job_templates", 
 ```
 
 Kind names are those of `roles/deploy_<kind>` (`organizations`, `teams`,
-`job_templates`, `role_team_assignments`, `authenticators`,
-`authenticator_maps`...), plus `credentials` and `notification_templates`. `labels` re-exports the job and workflow templates
+`job_templates`, `role_team_assignments`, `instances`, `instance_groups`,
+`authenticators`, `authenticator_maps`...), plus `credentials` and `notification_templates`. `labels` re-exports the job and workflow templates
 they come from. A wrong name stops the run and lists the valid ones.
 
 Result: `output/aap_config_as_code/`, ready to commit and run like Activity 2.
@@ -98,7 +102,8 @@ user role assignments, and the authenticator secrets the CaC needs at run time.
 Only the `roles/deploy_<kind>/vars/main.yml` files are generated. Each entry
 holds the options of its module, and the task passes the entry to the module
 as is. All fields are kept, including those equal to AAP defaults, so a run
-also undoes manual changes. Kinds, in deploy order: credential types,
+also undoes manual changes. Kinds, in deploy order: instances, instance
+groups, credential types,
 organizations, teams, labels, execution environments, projects, inventories,
 inventory sources, job templates, workflow job templates (with their nodes),
 schedules, custom role definitions, team role assignments, user role
@@ -131,6 +136,43 @@ At run time the CaC looks up the IDs the modules need with the
 `ansible.controller.controller_api` lookup. `cac_export_role_definitions`
 (default `all`, or a list of names) selects the custom roles to export.
 Removing an entry does not revoke the role: set `state: absent`.
+
+### Instances and instance groups
+
+For an AAP whose execution and hop nodes are VMs (for example outside the
+OpenShift cluster), the playbook reads the instances and the instance groups
+from the API; `ansible.controller.export` has neither. The CaC applies them
+with `ansible.controller.instance` and `ansible.controller.instance_group`.
+
+- **Instances**: only `execution` and `hop` nodes. Control and hybrid nodes
+  belong to the installer or the AAP operator. Peers are listed by receptor
+  address (the peer's hostname), so the mesh is rebuilt on any AAP; the CaC
+  registers all the nodes first, then sets the peers.
+- **Instance groups**: settings, container group pod spec (as is), credential
+  (by name, it must exist like other credentials) and the nodes pinned with
+  `policy_instance_list`. The built-in `controlplane` and `default` are not
+  generated.
+- **Links**: the instance groups of organizations, inventories, job templates
+  and schedules are kept, in order (AAP tries them in turn).
+- `cac_export_instances` (hostnames) and `cac_export_instance_groups` (names)
+  select what to export: default `all`.
+
+```yaml
+controller_instances:
+  - hostname: exec1.dmz.example.com
+    node_type: execution
+    enabled: true
+    managed_by_policy: true
+    capacity_adjustment: 1.0
+    peers_from_control_nodes: false
+    peers: [hop1.dmz.example.com]
+```
+
+Registering a node is half of the job: on a new or rebuilt AAP, download the
+node's **install bundle** (Instances > the node > Install bundle) and run it on
+the VM; it holds new receptor certificates. The CaC never removes a node (the
+API cannot delete one): set `node_state: deprovisioning` in its entry.
+Hostnames tie the output to your network: to move to another, edit them.
 
 ### Authenticators (gateway)
 
@@ -167,7 +209,8 @@ controller_authenticators:
   users by name: they must exist in AAP first (the playbook lists them).
 - **Built-in objects**: `Default` organization, `Demo *` objects, built-in
   execution environments, system job schedules, sources of constructed
-  inventories, the local (database) authenticator. Maps on the local
+  inventories, the local (database) authenticator, the `controlplane` and
+  `default` instance groups, control and hybrid nodes. Maps on the local
   authenticator are generated.
 - **Global role assignments** (e.g. `Platform Auditor`): they have no object
   and belong to the gateway.
