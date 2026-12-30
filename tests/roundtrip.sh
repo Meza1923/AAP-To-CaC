@@ -14,11 +14,14 @@ ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"
   \"projects\": [\"$P-project\"], \"inventory\": [\"$P-inv\", \"$P-smart\"],
   \"inventory_sources\": [\"$P-src\"], \"job_templates\": [\"$P-jt\"],
   \"workflow_job_templates\": [\"$P-wf\"], \"schedules\": [\"$P-sched\", \"$P-src-sched\"]},
-  \"cac_export_role_definitions\": [\"$P-role\"]}"
+  \"cac_export_role_definitions\": [\"$P-role\"], \"cac_export_authenticators\": [\"$P-github\"]}"
+# The test authenticator's secret (a throwaway value), for the fixtures and the apply.
+SECRET=$(head -c 18 /dev/urandom | base64)
 # How the generated playbook connects: an existing token (cac_token).
 AUTH='{"aap_hostname": "{{ lookup(\"env\", \"CONTROLLER_HOST\") }}",
   "cac_token": "{{ lookup(\"env\", \"CONTROLLER_OAUTH_TOKEN\") }}",
-  "aap_validate_certs": "{{ lookup(\"env\", \"CONTROLLER_VERIFY_SSL\") | default(true, true) | bool }}"}'
+  "aap_validate_certs": "{{ lookup(\"env\", \"CONTROLLER_VERIFY_SSL\") | default(true, true) | bool }}",
+  "cac_authenticator_secrets": {"cactest-a2c-github": {"SECRET": "'"$SECRET"'"}}}'
 
 N=0
 run() {  # run a playbook, keep its log, print the recap (or the error)
@@ -31,12 +34,13 @@ apply() { run "$W/a/aap_config_as_code/deploy_main.yaml" -e "$AUTH"; }
 cleanup() { [ "${KEEP:-0}" = 1 ] || { echo "== cleanup"; run tests/fixtures.yml -e cac_fixture_state=absent -e cac_fixture_delete_manual=true; }; }
 trap cleanup EXIT
 
-echo "== 1. create test objects";       run tests/fixtures.yml
+echo "== 1. create test objects";       run tests/fixtures.yml -e cac_test_auth_secret="$SECRET"
 echo "== 2. export + transform (A)";    export_transform a
 echo "== 3. delete the managed objects"; run tests/fixtures.yml -e cac_fixture_state=absent
 echo "== 4. apply A (recovery)";        apply
 echo "== 5. apply A again";             apply
-echo "   tasks that changed (expected: only the workflow with an approval node):"
+echo "   tasks that changed (expected: the workflow with an approval node, and the"
+echo "   authenticator, whose secret the module cannot compare):"
 awk '/^TASK/ {t=$0} /changed: \[/ && t {sub(/ \**$/, "", t); print "   " t; t=""}' "$W/$N.log"
 echo "== 6. drift: change a description by hand, apply A"
 cat >"$W/drift.yml" <<PB
