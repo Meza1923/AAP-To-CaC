@@ -18,9 +18,9 @@ ASSETS="{\"cac_export_assets\": {\"organizations\": [\"$P-org\"], \"teams\": [\"
   \"cac_export_instances\": [\"$P-hop.invalid\", \"$P-exec.invalid\"], \"cac_export_instance_groups\": [\"$P-ig\", \"$P-cg\"]}"
 # The test authenticator's secret (a throwaway value), for the fixtures and the apply.
 SECRET=$(head -c 18 /dev/urandom | base64)
-# How the generated playbook connects: an existing token (cac_token).
+# How the generated playbook connects: the AAP credential's variables, with a token.
 AUTH='{"aap_hostname": "{{ lookup(\"env\", \"CONTROLLER_HOST\") }}",
-  "cac_token": "{{ lookup(\"env\", \"CONTROLLER_OAUTH_TOKEN\") }}",
+  "aap_token": "{{ lookup(\"env\", \"CONTROLLER_OAUTH_TOKEN\") }}",
   "aap_validate_certs": "{{ lookup(\"env\", \"CONTROLLER_VERIFY_SSL\") | default(true, true) | bool }}",
   "cac_authenticator_secrets": {"cactest-a2c-github": {"SECRET": "'"$SECRET"'"}}}'
 

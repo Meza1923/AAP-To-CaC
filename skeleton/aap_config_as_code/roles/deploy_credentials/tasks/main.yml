@@ -4,7 +4,7 @@
 # Only credentials without typed secrets are listed: their secrets come from
 # lookups (deploy_credential_input_sources), so inputs hold no secret.
 - name: Ensure AAP credentials are configured
-  ansible.controller.credential: "{{ item | combine(cac_auth) }}"
+  ansible.controller.credential: "{{ item }}"
   loop: "{{ controller_credentials }}"
   loop_control:
     label: "{{ item.state }}: {{ item.organization }} / {{ item.name }} ({{ item.credential_type }})"

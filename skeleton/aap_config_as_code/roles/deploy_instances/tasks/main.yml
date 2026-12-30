@@ -5,13 +5,13 @@
 # remove one, set node_state: deprovisioning in its entry.
 # Two passes: a peer must exist before a node can connect to it.
 - name: Ensure AAP instances are registered
-  ansible.controller.instance: "{{ item | dict2items | rejectattr('key', 'eq', 'peers') | items2dict | combine(cac_auth) }}"
+  ansible.controller.instance: "{{ item | dict2items | rejectattr('key', 'eq', 'peers') | items2dict }}"
   loop: "{{ controller_instances }}"
   loop_control:
     label: "{{ item.hostname }}"
 
 - name: Ensure AAP instance peers are configured
-  ansible.controller.instance: "{{ {'hostname': item.hostname, 'peers': item.peers} | combine(cac_auth) }}"
+  ansible.controller.instance: "{{ {'hostname': item.hostname, 'peers': item.peers} }}"
   loop: "{{ controller_instances | selectattr('peers', 'defined') }}"
   loop_control:
     label: "{{ item.hostname }}: {{ item.peers | join(', ') }}"

@@ -2,7 +2,7 @@
 # Makes the gateway match the entries in vars/main.yml: each entry holds the
 # module options, passed as they are. Unlisted objects and fields stay unchanged.
 - name: Ensure AAP authenticator maps are configured
-  ansible.platform.authenticator_map: "{{ item | combine(cac_gateway_auth) }}"
+  ansible.platform.authenticator_map: "{{ item }}"
   loop: "{{ controller_authenticator_maps }}"
   loop_control:
     label: "{{ item.state }}: {{ item.authenticator }} / {{ item.name }}"

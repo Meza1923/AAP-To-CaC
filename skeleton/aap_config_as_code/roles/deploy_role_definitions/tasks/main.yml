@@ -2,7 +2,7 @@
 # Makes AAP match the entries in vars/main.yml: each entry holds the module
 # options, passed as they are. Unlisted objects and fields stay unchanged.
 - name: Ensure AAP custom role definitions are configured
-  ansible.controller.role_definition: "{{ item | combine(cac_auth) }}"
+  ansible.controller.role_definition: "{{ item }}"
   loop: "{{ controller_role_definitions }}"
   loop_control:
     label: "{{ item.state }}: {{ item.name }}"

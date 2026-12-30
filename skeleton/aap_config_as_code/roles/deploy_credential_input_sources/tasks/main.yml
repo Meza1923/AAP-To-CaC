@@ -10,9 +10,6 @@
     metadata: "{{ item.metadata }}"
     description: "{{ item.description | default(omit) }}"
     state: "{{ item.state }}"
-    controller_host: "{{ cac_auth.controller_host }}"
-    controller_oauthtoken: "{{ cac_auth.controller_oauthtoken }}"
-    validate_certs: "{{ cac_auth.validate_certs }}"
   vars:
     cac_target:
       name: "{{ item.target_credential }}"

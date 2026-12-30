@@ -1,34 +1,35 @@
 ---
-# Makes AAP match roles/*/vars/main.yml, using a temporary token. Only
-# "state: absent" entries are deleted; unlisted objects stay in AAP.
-# The AAP credential on the job template provides aap_hostname, aap_username
-# and aap_password. Outside AAP, pass them with -e, or pass cac_token.
+# Makes AAP match roles/*/vars/main.yml. Only "state: absent" entries are
+# deleted; unlisted objects stay in AAP.
+# Connection: the variables of the AAP credential on the job template
+# (aap_hostname, aap_token or aap_username + aap_password, aap_validate_certs).
+# Outside AAP, pass them with -e. With no token, the run makes a temporary one.
 # Authenticators with secrets need cac_authenticator_secrets (see
 # roles/deploy_authenticators).
 - name: Configure Ansible Automation Platform
   hosts: localhost
   connection: local
   gather_facts: false
-  vars_files:
-    - controller_vars.yml
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
-    cac_auth:
-      controller_host: "{{ controller_host }}"
-      controller_oauthtoken: "{{ cac_token | default(generated_token.ansible_facts.aap_token.token) }}"
-      validate_certs: "{{ controller_validate_certs }}"
-    # The same connection, as the ansible.platform (gateway) modules name it.
-    cac_gateway_auth:
-      aap_hostname: "{{ cac_auth.controller_host }}"
-      aap_token: "{{ cac_auth.controller_oauthtoken }}"
-      aap_validate_certs: "{{ cac_auth.validate_certs }}"
-    # Options of the controller_api lookup that turns names into IDs.
+    # The credential's token, else the temporary one (the credential gives an
+    # empty aap_token when it has none).
+    cac_aap_token: "{{ aap_token | default(generated_token.ansible_facts.aap_token.token | default(omit), true) }}"
+    # Options of the controller_api lookup that turns names into IDs (module
+    # defaults do not reach lookups).
     cac_lookup:
-      host: "{{ cac_auth.controller_host }}"
-      aap_token: "{{ cac_auth.controller_oauthtoken }}"
-      verify_ssl: "{{ cac_auth.validate_certs }}"
+      host: "{{ aap_hostname }}"
+      aap_token: "{{ cac_aap_token }}"
+      verify_ssl: "{{ aap_validate_certs | default(true) | bool }}"
       expect_one: true
       return_ids: true
+  # Both collections take the credential's aap_* names.
+  module_defaults:
+    group/ansible.controller.controller: &cac_connection
+      aap_hostname: "{{ aap_hostname }}"
+      aap_token: "{{ cac_aap_token }}"
+      aap_validate_certs: "{{ aap_validate_certs | default(true) | bool }}"
+    group/ansible.platform.gateway: *cac_connection
 
   tasks:
     - name: Show which commit this job applies
@@ -39,13 +40,11 @@
       ansible.platform.token:
         description: "Temporary CaC token, job {{ awx_job_id | default('') }}"
         scope: write
-        aap_hostname: "{{ controller_host }}"
         aap_username: "{{ aap_username }}"
         aap_password: "{{ aap_password }}"
-        aap_validate_certs: "{{ controller_validate_certs }}"
       register: generated_token
       no_log: true
-      when: cac_token is not defined
+      when: aap_token | default('') | length == 0
 
     - name: Apply the configuration, in dependency order
       block:
@@ -115,14 +114,10 @@
           ansible.builtin.include_role:
             name: deploy_authenticator_maps
       always:
-        # A token cannot delete itself: this logs in with the password.
+        # A write-scope token can delete itself.
         - name: Delete the temporary token
           ansible.platform.token:
             existing_token_id: "{{ generated_token.ansible_facts.aap_token.id | string }}"
             state: absent
-            aap_hostname: "{{ controller_host }}"
-            aap_username: "{{ aap_username }}"
-            aap_password: "{{ aap_password }}"
-            aap_validate_certs: "{{ controller_validate_certs }}"
           no_log: true
           when: generated_token is not skipped
